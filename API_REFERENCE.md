@@ -9,21 +9,22 @@
 
 | | KMBox B+ | Ferrum One | MAKCU |
 |---|---|---|---|
-| **Default baud** | 2,000,000 | 2,000,000 | 115,200 |
-| **Baud range** | Fixed | Fixed | 115,200 – 4,000,000 |
-| **Protocol** | ASCII | ASCII (KMBox-compatible) | ASCII + Binary V2 |
+| **Default baud** | 2,000,000 | 115,200 (Legacy API) | 115,200 |
+| **Baud range** | Fixed | up to 3,000,000 via `km.baud()` | V4: 115,200 or 4,000,000 only |
+| **Protocol** | ASCII | ASCII (KMBox-compatible) | ASCII + MAK_API binary (V4), V2 binary (V3.x) |
+| **`km.version()`** | `kmbox: ...` | `kmbox: Ferrum` (Software API), `kmbox: 2.0.0 Aug 31 2020 21:49:51` (Legacy API) | `km.MAKCU` |
 | **Max poll rate** | 1 kHz | 8 kHz | Varies (bInterval) |
-| **Pass-through** | `km.transform()` | `km.transform()` | `km.bypass()` |
+| **Pass-through** | `km.transform()` | not listed | `km.bypass()` |
 | **Bézier curves** | No | No | Yes |
 | **Absolute move** | No | No | Yes (`km.moveto`) |
-| **Button locking** | No | No | Yes |
-| **Axis streaming** | No | No | Yes |
+| **Button locking** | No | Yes (`km.lock_m*`, `km.catch_xy`) | Yes |
+| **Axis streaming** | No | Callbacks (`km.buttons`, `km.axes`, `km.keys`) | Yes |
 | **Raw HID frame** | No | No | Yes (`km.mo`) |
 
-**Ferrum One** is a documented drop-in replacement for the KMBox B+ Pro.
-It accepts all standard KMBox commands identically. The Ferrum "Software API"
-(extended binary protocol) requires the Windows companion app and is not
-available over direct serial.
+**Ferrum One** accepts the KMBox text commands. A direct serial connection
+to the board is the Ferrum **Legacy API** (no command echo, 115,200 baud at
+power-up). The **Software API** is a virtual COM port provided by the Ferrum
+Windows app; it echoes commands and ends replies with `>>> `. See section 3.
 
 ---
 
@@ -32,11 +33,28 @@ available over direct serial.
 ### Transport
 
 - **Serial**: 8N1, no flow control
-- **TX** (host → device): `km.command(args)\r\n`
-- **RX** (device → host): `km.<echo>\r\n>>>`
-- The `km.` prefix is optional on MAKCU (`.move(1,1)` works)
-- Setters echo their input as ACK (suppressible via `km.echo(0)` on MAKCU)
-- The `>>>` prompt indicates command completion
+- **TX** (host → device): `km.command(args)\r\n`. Ferrum accepts any mix
+  of `\r`/`\n` and recommends `\n` or `\r\n`; the MAKCU spec asks for
+  "a line ending" and the MAKCU Python library sends `\r\n`. This tool
+  sends `\r\n` to every device.
+- **RX** (device → host): `[<echo>\r\n] [<result>\r\n] >>> `
+
+The reply ends with the four bytes `>>> ` and **no line terminator**. The
+next reply's first line follows the space directly, so a line reader sees
+`>>> ERR` or `>>> km.move(1,1)`. Parse the prompt at the start of a line as
+soon as its four bytes arrive and strip it before looking at the rest.
+
+| Device / mode | Setter (e.g. `km.move`) | Query (e.g. `km.version()`) | Error |
+|---|---|---|---|
+| MAKCU, echo off (V4.039+ default) | nothing | `<result>\r\n>>> ` | `ERR\r\n>>> ` |
+| MAKCU, echo on | `<cmd>\r\n>>> ` | `<cmd>\r\n<result>\r\n>>> ` | `<cmd>\r\nERR\r\n>>> ` |
+| Ferrum Software API (echo on) | `<cmd>\r\n>>> ` | `<cmd>\r\n<result>\r\n>>> ` | invalid lines get no reply |
+| Ferrum Legacy API / `km.echo(0)` | nothing | `<result>\r\n` | invalid lines get no reply |
+| KMBox B+ (no spec checked here) | `<cmd>\r\n>>> ` | `<cmd>\r\n<result>\r\n>>> ` | — |
+
+MAKCU `km.version()` is never echoed on V4.039+, even with echo on; V27/V29
+echo the query line first. Ferrum callbacks end with `>>> ` even with echo
+off (section 3).
 
 ### 1.1 Mouse Movement
 
@@ -46,12 +64,13 @@ Relative mouse move.
 
 | Param | Type | Range | Description |
 |-------|------|-------|-------------|
-| `dx` | int | -127 to 127 | Horizontal delta (pixels) |
-| `dy` | int | -127 to 127 | Vertical delta (pixels) |
+| `dx` | int | KMBox/Ferrum -127 to 127; MAKCU V4 -32768 to 32767 | Horizontal delta (pixels) |
+| `dy` | int | as `dx` | Vertical delta (pixels) |
 
 ```
 TX: km.move(10,-3)\r\n
-RX: km.move(10,-3)\r\n>>>\r\n
+RX: km.move(10,-3)\r\n>>>             (echo on; ">>> " has no line ending)
+RX: (nothing)                          (MAKCU echo off, Ferrum Legacy API)
 ```
 
 **Devices**: KMBox ✓ Ferrum ✓ MAKCU ✓
@@ -116,8 +135,8 @@ Individual button control.
 
 ```
 TX: km.left(1)\r\n        # press left button
-TX: km.left()\r\n          # query lock state
-RX: km.left(0)\r\n>>>\r\n
+TX: km.left()\r\n          # query
+RX: 0\r\n>>>                # MAKCU echo off; with echo on the query line comes first
 ```
 
 **Devices**: KMBox ✓ Ferrum ✓ MAKCU ✓
@@ -161,9 +180,9 @@ Scroll wheel.
 
 | Param | Type | Description |
 |-------|------|-------------|
-| `delta` | int | Scroll steps. **MAKCU**: clamped to ±1 per call |
+| `delta` | int | Scroll steps. **MAKCU V4**: -32768..32767 (legacy firmware clamps to ±1). **Ferrum**: clamped to -128..127 |
 
-**Devices**: KMBox ✓ Ferrum ✓ MAKCU ✓ (clamped)
+**Devices**: KMBox ✓ Ferrum ✓ MAKCU ✓
 
 #### `km.pan(steps)` / `km.tilt(steps)`
 
@@ -200,7 +219,7 @@ Move to absolute position then perform a silent left click.
 Returns current pointer position.
 
 ```
-RX: km.getpos(123,456)\r\n>>>\r\n
+RX: km.getpos(123,456)\r\n>>> 
 ```
 
 #### `km.screen(w, h)`
@@ -232,6 +251,9 @@ TX: km.lock_mw+(1)\r\n     # lock positive scroll only
 ```
 
 #### `km.catch_<target>(mode)`
+
+Legacy MAKCU firmware only; V4 does not support `km.catch_*`. (Ferrum's
+`km.catch_xy` is a different command, see section 3.)
 
 Enable catch on a locked **button** (not axes). Requires the corresponding
 `km.lock_<target>` to be set first.
@@ -277,14 +299,16 @@ Individual axis inversion and swap controls. Physical input only.
 
 #### `km.transform(sx, sy, enable)` — KMBox / Ferrum
 
-Controls physical mouse input pass-through on KMBox and Ferrum.
+Controls physical mouse input pass-through on KMBox. Ferrum's command list
+does not include it (Ferrum accepts and ignores unknown `km.` commands), so
+this tool does not send it to Ferrum.
 
 | Configuration | Effect |
 |---------------|--------|
 | `km.transform(0, 0, 1)` | Block physical mouse |
 | `km.transform(256, 256, 0)` | Restore full pass-through |
 
-**Devices**: KMBox ✓ Ferrum ✓
+**Devices**: KMBox ✓ Ferrum ✗
 
 #### `km.bypass(mode)` — MAKCU
 
@@ -397,13 +421,16 @@ Stream mouse data as 8-byte binary frames.
 | 2 | Constructed frame (after remapping/masking) |
 | 0 | Disable streaming |
 
-Period: 1–1000ms. Streaming output: `km.mouse<8 bytes>\r\n>>>`
+Period: 1–1000ms. Streaming output: `km.mouse<8 bytes>\r\n>>> ` (legacy firmware).
 
 #### `km.buttons(mode, period_ms)`
 
 Stream button state as 1-byte bitmask.
 
-Output: `km.buttons<mask_u8>\r\n>>>`
+Output on MAKCU V4 (modes 1 and 2): `km.` + mask byte + `\r\n`, no prompt.
+Mode 3 sends the bare mask byte. The mask byte can be `0x0A` or `0x0D`, so
+read it before splitting lines. (Ferrum sends the same with a trailing
+`>>> `, section 3.)
 
 #### `km.axis(mode, period_ms)`
 
@@ -500,163 +527,190 @@ descriptor bytes). Useful for debugging devices that fail to enumerate.
 
 ---
 
-## 2. MAKCU V2 Binary Protocol
+## 2. MAKCU Binary Protocols
 
-Lower-latency binary framing available on MAKCU alongside the ASCII protocol.
-Mirrors the ASCII command set but with binary encoding for reduced parsing overhead.
+MAKCU accepts text and binary frames on the same port. This tool uses the
+text API by default (every MAKCU firmware accepts it). Select a binary
+format with `--wire mak-api` (V4) or `--wire v2` (legacy V3.x firmware).
 
-### Transport
+### 2.1 V4 MAK_API (current firmware)
 
-Both protocols coexist on the same serial port. The parser distinguishes
-frames by the `0x50` start byte.
-
-### Frame Format
-
-**TX (host → device)**:
+Source: makcu.com/api/versions, "MAK_API binary reference (V4, DE AD framed)".
 
 ```
-[0x50] [CMD] [LEN_LO] [LEN_HI] [PAYLOAD...]
+DE AD | LEN:u16 LE | CMD:u8 | PAYLOAD[LEN]        LEN counts the payload only
 ```
 
-| Field | Size | Description |
-|-------|------|-------------|
-| `0x50` | 1 byte | Frame start marker (ASCII 'P') |
-| CMD | 1 byte | Command byte |
-| LEN | 2 bytes | Payload length (little-endian u16) |
-| PAYLOAD | N bytes | Command-specific data |
+| Reply | Bytes |
+|---|---|
+| SET accepted | none |
+| SET/GET rejected | `DE AD 01 00 <CMD> FF` |
+| GET result | `DE AD <LEN> <CMD> <RESULT[LEN]>` |
 
-**RX — Setters**:
+Commands this tool sends:
 
-```
-[0x50] [CMD] [LEN_LO] [LEN_HI] [status]
-```
+| CMD | Name | Payload | Example |
+|---|---|---|---|
+| `0x11` | LEFT | state:u8 (0/1) | `DE AD 01 00 11 01` left down |
+| `0x12` | RIGHT | state:u8 | `DE AD 01 00 12 00` |
+| `0x13` | MIDDLE | state:u8 | `DE AD 01 00 13 01` |
+| `0x14` | SIDE1 | state:u8 | `DE AD 01 00 14 01` |
+| `0x15` | SIDE2 | state:u8 | `DE AD 01 00 15 00` |
+| `0x18` | MOVE | x:i16 y:i16 | `DE AD 04 00 18 0A 00 FB FF` move(10,-5) |
+| `0x19` | WHEEL | delta:i16 | `DE AD 02 00 19 FF FF` wheel(-1) |
 
-| Status | Meaning |
-|--------|---------|
-| `0x00` | OK (success) |
-| `0x01` | ERR (error) |
+Device-to-host frames `0x53` and `0x75` are input-change stream events.
+For INTERPOLATE (`0x1F`) a GET result of `FF` means AUTO, not a rejection.
 
-**RX — Getters**:
+### 2.2 Baud rate (MAKCU)
 
-```
-[0x50] [CMD] [LEN_LO] [LEN_HI] [data...]
-```
-
-All multi-byte values are **little-endian**.
-
-### Command Bytes
-
-#### Mouse Buttons
-
-| CMD | ASCII Equivalent | Payload (SET) | Payload (GET) |
-|-----|-----------------|---------------|---------------|
-| `0x08` | `km.left(state)` | `[state:u8]` | Returns lock state: u8 |
-| `0x0A` | `km.middle(state)` | `[state:u8]` | Returns lock state: u8 |
-| `0x11` | `km.right(state)` | `[state:u8]` | Returns lock state: u8 |
-| `0x12` | `km.side1(state)` | `[state:u8]` | Returns lock state: u8 |
-| `0x13` | `km.side2(state)` | `[state:u8]` | Returns lock state: u8 |
-
-State values: `0`=release, `1`=down, `2`=silent_release
-
-**Example — Press left button**:
-```
-TX: 50 08 01 00 01
-     │  │  │  │  └── state=1 (down)
-     │  │  │  └───── LEN_HI=0
-     │  │  └──────── LEN_LO=1 (1 byte payload)
-     │  └─────────── CMD=0x08 (left)
-     └────────────── start
-RX: 50 08 01 00 00
-                 └── status=0x00 (OK)
-```
-
-#### System
-
-| CMD | ASCII Equivalent | Payload (SET) |
-|-----|-----------------|---------------|
-| `0xB1` | `km.baud(rate)` | `[rate:u32 LE]` |
-
-**Example — Query baud rate**:
-```
-TX: 50 B1 00 00           (no payload = GET)
-RX: 50 B1 04 00 00 C2 01 00
-                   └──────── 0x0001C200 = 115200 (little-endian)
-```
-
-#### Legacy Baud Rate Frame
-
-A separate frame format also accepted for baud rate changes:
+V4 accepts only **115,200** (power-up rate) and **4,000,000**. The rate is
+not persisted. Switch with the legacy set-baud frame (V4.039 and later, and
+V3 firmware) or `km.baud(rate)` (V4.073 and later). Send it at the current
+rate, then reopen the port at the new rate.
 
 ```
-[0xDE] [0xAD] [LEN_LO] [LEN_HI] [0xA5] [baud_rate:u32 LE]
+[0xDE] [0xAD] [05 00] [0xA5] [baud_rate:u32 LE]     LEN=5 counts the command byte
+
+DE AD 05 00 A5 00 C2 01 00      115,200
+DE AD 05 00 A5 00 09 3D 00      4,000,000
 ```
 
-**Example — Set 115200 baud**:
+### 2.3 Legacy V2 binary (V3.x firmware)
+
+Source: makcu.com/en/api, "V2 API (Binary)". V4 firmware does not
+implement these opcodes, and the two opcode spaces differ (`0x18` is V4
+MOVE but V2 wheel). `0x50` is ASCII `P`, so this tool only parses `0x50`
+frames in `--wire v2` mode.
+
 ```
-DE AD 05 00 A5 00 C2 01 00
-│  │  │  │  │  └──────────── baud = 115200 (LE32)
-│  │  │  │  └─────────────── cmd = 0xA5
-│  │  └──┴────────────────── length = 5
-└──┴──────────────────────── sync = 0xDEAD
+TX:         [0x50] [CMD] [LEN_LO] [LEN_HI] [PAYLOAD...]
+RX setter:  [0x50] [CMD] [01 00] [0x00 = OK | 0x01 = ERR]
+RX getter:  [0x50] [CMD] [LEN_LO] [LEN_HI] [data...]
 ```
 
-### Notes
+| CMD | ASCII equivalent | Payload |
+|-----|------------------|---------|
+| `0x08` | `km.left(state)` | state:u8 (0 release, 1 down, 2 silent release) |
+| `0x11` | `km.right(state)` | state:u8 |
+| `0x0A` | `km.middle(state)` | state:u8 |
+| `0x12` | `km.side1(state)` | state:u8 |
+| `0x13` | `km.side2(state)` | state:u8 |
+| `0x0D` | `km.move(dx,dy[,segments[,cx1,cy1]])` | x:i16 y:i16 segments:u8 cx1:i8 cy1:i8 |
+| `0x18` | `km.wheel(delta)` | delta:i8 |
+| `0xB1` | `km.baud(rate)` | rate:u32 LE (persistent on V3) |
 
-- Binary mouse move/mo command bytes are **not documented** in the public
-  MAKCU API as of v3.9. Use the ASCII `km.move()` command for mouse movement.
-- The binary and ASCII parsers coexist — MAKCU responds to ASCII commands
-  with ASCII responses even when the binary protocol is active.
-- Streaming responses (`km.mouse`, `km.buttons`) use their own binary
-  subformat within the ASCII response frame.
+This tool sends move as `50 0D 07 00 <x> <y> 01 00 00` (one segment, no
+control points).
+
+```
+TX: 50 08 01 00 01      left down
+RX: 50 08 01 00 00      OK
+
+TX: 50 B1 00 00         GET baud
+RX: 50 B1 04 00 00 C2 01 00      115,200
+```
 
 ---
 
-## 3. Ferrum Software API (Windows Only)
+## 3. Ferrum
 
-The Ferrum One has an extended "Software API" that supports KMBox Net-style
-commands over UDP and DHZBox-style commands over UDP, in addition to the
-KM serial commands. This API requires the Ferrum companion app running on
-Windows and is **not available over direct serial on macOS/Linux**.
+Source: ferrumllc.github.io/software_api (KM API, Legacy API).
 
-For direct serial communication (the use case of this tool), Ferrum
-uses the standard ASCII protocol documented in Section 1.
+### 3.1 Two ways to connect
 
-**Documentation**: https://ferrumllc.github.io/software_api.html
+| | Legacy API | Software API |
+|---|---|---|
+| Port | the board's own serial port (CP210x) | virtual COM port from the Ferrum app (Windows) |
+| Baud | 115,200 at power-up; `km.baud(rate)` | not applicable |
+| Echo | off | on by default (reset to on when the port closes) |
+| `km.version()` | `kmbox: 2.0.0 Aug 31 2020 21:49:51` | `kmbox: Ferrum` |
+
+This tool opens serial ports directly, so it starts in Legacy API mode and
+switches to Software API framing when `km.version()` answers
+`kmbox: Ferrum` (or when a command prompt arrives).
+
+### 3.2 Replies
+
+- Echo on: `<line>\r\n`, then the result and `\r\n` if there is one, then
+  `>>> ` with no line terminator.
+- Echo off (`km.echo(0)`, Legacy API): a setter sends nothing; a query sends
+  `<result>\r\n` and no prompt.
+- Lines that do not parse get no reply. Unsupported `km.` commands are
+  accepted, echoed (when echo is on) and ignored. There is no `ERR` reply.
+
+### 3.3 Callbacks
+
+Callbacks always end with `>>> `, even with echo off. The tool reports
+them as callbacks and does not count their prompt as a command reply.
+
+```
+km.<mask byte>\r\n>>>          km.buttons(1); mask bits 0..4 = left, right, middle, side1, side2
+Axes(x, y, scroll)\r\n>>>      km.axes(1)
+Keys(4, 5)\r\n>>>              km.keys(1)
+```
+
+### 3.4 `km.catch_xy([duration[, include_sw_input]])`
+
+Sums mouse X/Y over the last `duration` ms (default 1000, values above 1000
+act as 1000). `include_sw_input` is `true` or `false` (any case). Reply:
+`(x, y)`, e.g.
+
+```
+TX: km.catch_xy(10, true)\r\n
+RX: km.catch_xy(10, true)\r\n(500, -500)\r\n>>>      (echo on)
+RX: (500, -500)\r\n                                    (echo off)
+```
+
+`proto_fmt_ferrum_catch_xy()` and `proto_parse_ferrum_xy()` implement both
+sides.
+
+### 3.5 Baud (Legacy API only)
+
+`km.baud(rate)\r\n` changes the rate immediately with no reply; reopen the
+port at the new rate. The rate resets to 115,200 at power-up. The spec
+recommends not going above 3,000,000, which is also the CP2102N's limit;
+the tool refuses higher rates for Ferrum.
 
 ---
 
-## 4. Wire Examples
+## 4. Connecting (what this tool does)
 
-### Relative Mouse Move — All Devices (ASCII)
+On connect the tool sends `km.version()\r\n` and reads the reply:
+
+| Reply line | Identified as |
+|---|---|
+| `km.MAKCU` | MAKCU |
+| `kmbox: Ferrum` | Ferrum, Software API |
+| other `kmbox: ...` | KMBox B+, or Ferrum Legacy API |
+
+It probes the device's power-up rate first, then the requested rate, and for
+MAKCU the other of 115,200 and 4,000,000 (the MAKCU spec says to probe
+both). If the device answers at a rate other than the requested one, the
+tool sends the switch command (MAKCU frame `DE AD 05 00 A5 <u32>`, Ferrum
+`km.baud(rate)`), waits 20 ms, reopens at the requested rate and probes
+again; if nothing answers it goes back to the rate that worked. A MAKCU rate
+other than 115,200 or 4,000,000 is opened as asked, with a warning. The
+result is shown in the status line and the debug log.
+
+OK/ERR statistics count one per completed reply (not per line). A device
+with echo off sends nothing for `km.move`, so its OK count stays at zero.
+
+### Wire examples
 
 ```
-Host → Device:  km.move(10,-3)\r\n
-Device → Host:  km.move(10,-3)\r\n>>>\r\n
+Relative move, text (all devices)
+  Host → Device:  km.move(10,-3)\r\n                 (16 bytes)
+  Device → Host:  km.move(10,-3)\r\n>>>              (echo on)
+
+Relative move, MAKCU MAK_API
+  Host → Device:  DE AD 04 00 18 0A 00 FD FF         (9 bytes)
+  Device → Host:  nothing (accepted SET)
+
+Two errors in a row, MAKCU
+  Device → Host:  ERR\r\n>>> ERR\r\n>>>
+  Read as:        ERR, prompt, ERR, prompt  →  2 error replies
 ```
-
-Total TX bytes: 17
-
-### Button Press — MAKCU Binary V2
-
-```
-Host → Device:  50 08 01 00 01       (left down)
-Device → Host:  50 08 01 00 00       (OK)
-
-Host → Device:  50 08 01 00 00       (left release)
-Device → Host:  50 08 01 00 00       (OK)
-```
-
-Total TX bytes per action: 5
-
-### Bézier Curve Move — MAKCU ASCII
-
-```
-Host → Device:  km.move(100,50,8,40,25,80,10)\r\n
-Device → Host:  km.move(100,50,8,40,25,80,10)\r\n>>>\r\n
-```
-
-The firmware generates 8 intermediate HID frames along the cubic Bézier
-curve defined by start=(0,0), P1=(40,25), P2=(80,10), end=(100,50).
 
 ---
 
@@ -664,7 +718,8 @@ curve defined by start=(0,0), P1=(40,25), P2=(80,10), end=(100,50).
 
 | Source | URL |
 |--------|-----|
-| MAKCU API v3.9 | https://www.makcu.com/en/api |
+| MAKCU API (V4 text API, legacy text and V2 binary) | https://www.makcu.com/en/api |
+| MAKCU versions and MAK_API binary reference | https://makcu.com/api/versions |
+| MAKCU Python library (wire behaviour of a real client) | PyPI `makcu` 2.3.1 (makcu-py-lib, third party) |
+| Ferrum KM API and Legacy API | https://ferrumllc.github.io/software_api.html |
 | Ferrum Developer Docs | https://ferrumllc.github.io/ |
-| Ferrum Software API | https://ferrumllc.github.io/software_api.html |
-| Ferrum Product Page | https://xferrum.ai/products/ferrum-one |

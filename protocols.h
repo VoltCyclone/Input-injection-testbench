@@ -11,34 +11,32 @@
  * │ Device       │ ASCII (text)   │ Binary       │ Default Baud     │
  * ├──────────────┼────────────────┼──────────────┼──────────────────┤
  * │ KMBox B+     │ ✓ (native)     │ ✗            │ 2,000,000        │
- * │ Ferrum One   │ ✓ (compatible) │ ✗            │ 2,000,000        │
+ * │ Ferrum One   │ ✓ (compatible) │ ✗            │ 115,200          │
  * │ MAKCU        │ ✓ (default)    │ ✓ MAK_API/V2 │ 115,200          │
  * └──────────────────────────────────────────────────────────────────┘
  *
- * Ferrum One is a KMBox B+ Pro drop-in replacement — same text protocol,
- * same baud, same command set. The Ferrum "Software API" (custom binary
- * extensions) requires the Ferrum Windows companion app and is not
- * available over direct serial on macOS/Linux.
- *   Source: https://ferrumllc.github.io/
- *           https://xferrum.ai/products/ferrum-one
+ * Ferrum: direct serial to the board is the Legacy API (no echo, 115200 at
+ * power-up, km.baud() to change). The Software API is a virtual COM port
+ * from the Ferrum Windows app; it echoes and ends replies with ">>> ".
+ *   Source: https://ferrumllc.github.io/software_api.html
+ * MAKCU: https://www.makcu.com/en/api and https://makcu.com/api/versions
  *
- * ─── ASCII / Legacy Protocol ───────────────────────────────────────
+ * ─── Text protocol ─────────────────────────────────────────────────
  *
- * Text-based serial. All three devices support this identically for
- * basic mouse/keyboard injection.
+ *   TX (host → device):  km.command(args)\r\n
+ *   RX (device → host):  [<echo>\r\n] [<result>\r\n] ">>> "
  *
- *   TX (host → device):  km.command(args)\n   or  .command(args)\n
- *   RX (device → host):  km.<echo>\r\n>>>
- *
- *   The "km." prefix is optional on MAKCU (".move(1,1)" works).
- *   Responses start with "km." and end with "\r\n>>>".
- *   Setters echo their input as ACK (suppressible via km.echo(0)).
- *   "ok" and ">>>" indicate success. Lines starting "ERR" are errors.
+ *   The prompt is ">>> " with no line terminator after it, so the next
+ *   reply's first line follows it directly (">>> ERR"). Errors are "ERR"
+ *   (MAKCU); Ferrum sends nothing for invalid lines. With echo off a setter
+ *   sends nothing; MAKCU queries still end with ">>> ", Ferrum results do
+ *   not. Ferrum callbacks ("km." + mask, "Axes(...)", "Keys(...)") end with
+ *   ">>> " even with echo off. See proto_event_t.
  *
  *   ── Mouse Commands ──
  *
  *   km.move(dx, dy)
- *       Relative mouse move. dx/dy clamped to [-127, 127] by HID limits.
+ *       Relative mouse move. KMBox/Ferrum: -127..127. MAKCU V4: -32768..32767.
  *       Supported: KMBox ✓  Ferrum ✓  MAKCU ✓
  *
  *   km.move(dx, dy, segments)
@@ -69,8 +67,9 @@
  *       Supported: KMBox ✓  Ferrum ✓  MAKCU ✓
  *
  *   km.wheel(delta)
- *       Scroll wheel. On MAKCU, delta is clamped to ±1 per call.
- *       Supported: KMBox ✓  Ferrum ✓  MAKCU ✓ (clamped)
+ *       Scroll wheel. MAKCU V4: i16 (legacy firmware clamps to ±1).
+ *       Ferrum clamps to -128..127.
+ *       Supported: KMBox ✓  Ferrum ✓  MAKCU ✓
  *
  *   km.mo(buttons, x, y, wheel, pan, tilt)
  *       Send a complete raw HID mouse frame in one command.
@@ -101,7 +100,7 @@
  *   km.transform(sx, sy, enable)
  *       Input passthrough transform. sx/sy=0 with enable=1 blocks physical
  *       mouse. sx=256,sy=256 with enable=0 restores passthrough.
- *       Supported: KMBox ✓  Ferrum ?  MAKCU ✗ (use km.bypass instead)
+ *       Supported: KMBox ✓  Ferrum ✗ (not listed)  MAKCU ✗ (use km.bypass instead)
  *
  *   ── MAKCU-Specific Mouse Extensions ──
  *
@@ -111,7 +110,7 @@
  *       Axes: mx, my, mw (full), mx+/mx-/my+/my-/mw+/mw- (directional)
  *       state: 1=lock, 0=unlock. GET returns current lock state.
  *
- *   km.catch_<target>(mode)
+ *   km.catch_<target>(mode)   (legacy MAKCU firmware; not on V4)
  *       Enable catch on a locked button (buttons only, not axes).
  *       Requires corresponding km.lock_<target> to be set first.
  *       mode: 0=auto, 1=manual
@@ -142,14 +141,17 @@
  *   km.mask(key, mode)  Mask key. mode: 0=off, 1=on.
  *   km.remap(src, dst)  Remap physical key. (src, 0) clears.
  *
- *   ── Streaming (MAKCU Only) ──
+ *   ── Streaming / callbacks ──
  *
- *   km.mouse(mode, period_ms)    Stream mouse as 8-byte binary frames
- *   km.buttons(mode, period_ms)  Stream button mask (1 byte)
+ *   km.mouse(mode, period_ms)    Stream mouse as 8-byte binary frames (legacy MAKCU)
+ *   km.buttons(mode)             Button mask: MAKCU V4 "km." + mask + "\r\n"
+ *                                (no prompt; mode 3: bare byte). Ferrum:
+ *                                "km." + mask + "\r\n>>> ".
  *   km.axis(mode, period_ms)     Stream axis data as "raw(x,y,w)"
  *   km.keyboard(mode, period_ms) Stream keys as "keyboard(raw,shift,'h')"
  *     mode: 1=raw (physical), 2=constructed (post-remap). (0) disables.
- *     Streaming replies still end with \r\n>>> but payload is binary.
+ *     The mask byte can be 0x0A or 0x0D; the parser reads it before
+ *     splitting lines.
  *
  *   ── Misc Commands ──
  *
