@@ -147,9 +147,10 @@ TEST(profile_kmbox) {
 TEST(profile_ferrum) {
     const device_profile_t* p = proto_get_profile(DEV_FERRUM);
     ASSERT_STR_EQ(p->short_name, "ferrum");
-    ASSERT_EQ_INT(p->default_baud, 2000000);
-    ASSERT(p->has_transform == true);
+    ASSERT_EQ_INT(p->default_baud, 115200);   // Legacy API starting rate
+    ASSERT(p->has_transform == false);        // not in the Ferrum command list
     ASSERT(p->has_binary_v2 == false);
+    ASSERT(p->has_mak_api == false);
 }
 
 TEST(profile_makcu) {
@@ -693,6 +694,168 @@ TEST(parse_text_mode_ignores_0x50) {
 }
 
 // ============================================================================
+// Ferrum tests
+// ============================================================================
+
+TEST(ferrum_no_transform) {
+    proto_state_t s; proto_init(&s, DEV_FERRUM);
+    uint8_t buf[64];
+    ASSERT_EQ_INT(proto_fmt_transform(&s, buf, sizeof(buf), 0, 0, true), -1);
+}
+
+TEST(ferrum_legacy_api_no_echo) {
+    // Legacy API (direct serial): setters reply nothing, a query replies "<result>\r\n"
+    proto_state_t s; proto_init(&s, DEV_FERRUM);
+    ASSERT(s.prompted == false);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "1\r\n");
+    ASSERT_EQ_INT(log.count, 2);
+    ASSERT_EQ_INT(log.kind[0], PROTO_EV_LINE);
+    ASSERT_STR_EQ(log.data[0], "1");
+    ASSERT_EQ_INT(log.kind[1], PROTO_EV_REPLY);
+    ASSERT_EQ_INT(log.result[1], PROTO_OK);
+}
+
+TEST(ferrum_software_api_echo_and_prompt) {
+    // Software API: "<command>\r\n" [<result>\r\n] ">>> "
+    proto_state_t s; proto_init(&s, DEV_FERRUM);
+    proto_apply_identity(&s, PROTO_ID_FERRUM);
+    ASSERT(s.prompted == true);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "km.move(10, 10)\r\n>>> km.left()\r\n0\r\n>>> ");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 2);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_LINE, PROTO_OK), 3);
+}
+
+TEST(ferrum_legacy_switches_to_prompted_on_prompt) {
+    // A device that does send prompts is not double counted
+    proto_state_t s; proto_init(&s, DEV_FERRUM);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "kmbox: 2.0.0 Aug 31 2020 21:49:51\r\n>>> 1\r\n>>> ");
+    ASSERT(s.prompted == true);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 2);
+}
+
+TEST(ferrum_button_callback_prompt_is_not_a_reply) {
+    // "km." + mask byte + "\r\n>>> ", with echo on or off
+    for (int prompted = 0; prompted <= 1; prompted++) {
+        proto_state_t s; proto_init(&s, DEV_FERRUM);
+        proto_set_prompted(&s, prompted);
+        parse_log_t log = {0};
+        const uint8_t in[] = { 'k','m','.',0x09,'\r','\n','>','>','>',' ' };
+        feed(&s, &log, in, sizeof(in));
+        ASSERT_EQ_INT(log.count, 2);
+        ASSERT_EQ_INT(log.kind[0], PROTO_EV_CALLBACK);
+        ASSERT_EQ_INT((uint8_t)log.data[0][3], 0x09);
+        ASSERT_EQ_INT(log.kind[1], PROTO_EV_PROMPT);
+        ASSERT(s.prompted == (bool)prompted);   // callback prompt does not switch modes
+    }
+}
+
+TEST(ferrum_axes_keys_callbacks) {
+    proto_state_t s; proto_init(&s, DEV_FERRUM);
+    proto_apply_identity(&s, PROTO_ID_FERRUM);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "Axes(1, -2, 0)\r\n>>> Keys(4, 5)\r\n>>> km.move(1, 1)\r\n>>> ");
+    ASSERT_EQ_INT(log.kind[0], PROTO_EV_CALLBACK);
+    ASSERT_STR_EQ(log.data[0], "Axes(1, -2, 0)");
+    ASSERT_EQ_INT(log.kind[2], PROTO_EV_CALLBACK);
+    ASSERT_STR_EQ(log.data[2], "Keys(4, 5)");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 1);   // only km.move
+}
+
+TEST(ferrum_catch_xy_format) {
+    uint8_t buf[64];
+    int n = proto_fmt_ferrum_catch_xy(buf, sizeof(buf), -1, -1);
+    ASSERT_STR_EQ((char*)buf, "km.catch_xy()\r\n");
+    ASSERT_EQ_INT(n, 15);
+    proto_fmt_ferrum_catch_xy(buf, sizeof(buf), 10, -1);
+    ASSERT_STR_EQ((char*)buf, "km.catch_xy(10)\r\n");
+    n = proto_fmt_ferrum_catch_xy(buf, sizeof(buf), 10, 1);
+    ASSERT_BYTES(buf, n, 'k','m','.','c','a','t','c','h','_','x','y','(','1','0',',',' ',
+                         't','r','u','e',')','\r','\n');
+    proto_fmt_ferrum_catch_xy(buf, sizeof(buf), 5000, 0);    // > 1000 behaves as 1000
+    ASSERT_STR_EQ((char*)buf, "km.catch_xy(1000, false)\r\n");
+    proto_fmt_ferrum_catch_xy(buf, sizeof(buf), -1, 1);      // include_sw needs a duration
+    ASSERT_STR_EQ((char*)buf, "km.catch_xy(1000, true)\r\n");
+    ASSERT_EQ_INT(proto_fmt_ferrum_catch_xy(buf, 10, 10, 1), -1);
+}
+
+TEST(ferrum_catch_xy_result) {
+    int x = 0, y = 0;
+    ASSERT(proto_parse_ferrum_xy("(500, -500)", &x, &y));
+    ASSERT_EQ_INT(x, 500);
+    ASSERT_EQ_INT(y, -500);
+    ASSERT(proto_parse_ferrum_xy("(0,0)", &x, &y));
+    ASSERT_EQ_INT(x, 0);
+    ASSERT(!proto_parse_ferrum_xy("km.catch_xy(10)", &x, &y));
+    ASSERT(!proto_parse_ferrum_xy("(1, 2) junk", &x, &y));
+    ASSERT(!proto_parse_ferrum_xy("(1)", &x, &y));
+    ASSERT(!proto_parse_ferrum_xy(NULL, &x, &y));
+}
+
+TEST(ferrum_catch_xy_reply_through_parser) {
+    // Echo on: command echo, result, prompt. The result line is the "(x, y)" line.
+    proto_state_t s; proto_init(&s, DEV_FERRUM);
+    proto_apply_identity(&s, PROTO_ID_FERRUM);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "km.catch_xy(10, true)\r\n(500, -500)\r\n>>> ");
+    int x = 0, y = 0;
+    ASSERT(!proto_parse_ferrum_xy(log.data[0], &x, &y));
+    ASSERT(proto_parse_ferrum_xy(log.data[1], &x, &y));
+    ASSERT_EQ_INT(x, 500);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 1);
+}
+
+TEST(ferrum_baud_format) {
+    uint8_t buf[32];
+    int n = proto_fmt_ferrum_baud(buf, sizeof(buf), 2000000);
+    ASSERT_BYTES(buf, n, 'k','m','.','b','a','u','d','(','2','0','0','0','0','0','0',')','\r','\n');
+    ASSERT_EQ_INT(proto_fmt_ferrum_baud(buf, sizeof(buf), 4000000), -1);
+    ASSERT_EQ_INT(proto_fmt_ferrum_baud(buf, sizeof(buf), 0), -1);
+}
+
+// ============================================================================
+// Identification tests
+// ============================================================================
+
+TEST(version_probe_bytes) {
+    uint8_t buf[32];
+    int n = proto_fmt_version_probe(buf, sizeof(buf));
+    ASSERT_BYTES(buf, n, 'k','m','.','v','e','r','s','i','o','n','(',')','\r','\n');
+    ASSERT_EQ_INT(proto_fmt_version_probe(buf, 4), -1);
+}
+
+TEST(identify_lines) {
+    ASSERT_EQ_INT(proto_identify_line("km.MAKCU"), PROTO_ID_MAKCU);
+    ASSERT_EQ_INT(proto_identify_line("kmbox: Ferrum"), PROTO_ID_FERRUM);
+    ASSERT_EQ_INT(proto_identify_line("kmbox: 2.0.0 Aug 31 2020 21:49:51"), PROTO_ID_KMBOX);
+    ASSERT_EQ_INT(proto_identify_line("km.version()"), PROTO_ID_UNKNOWN);   // echo
+    ASSERT_EQ_INT(proto_identify_line("km.MAKCU.extra"), PROTO_ID_UNKNOWN);
+    ASSERT_EQ_INT(proto_identify_line(NULL), PROTO_ID_UNKNOWN);
+    ASSERT(proto_identity_matches(DEV_MAKCU, PROTO_ID_MAKCU));
+    ASSERT(!proto_identity_matches(DEV_MAKCU, PROTO_ID_KMBOX));
+    ASSERT(proto_identity_matches(DEV_FERRUM, PROTO_ID_FERRUM));
+    ASSERT(proto_identity_matches(DEV_FERRUM, PROTO_ID_KMBOX));
+    ASSERT(!proto_identity_matches(DEV_KMBOX, PROTO_ID_MAKCU));
+}
+
+TEST(identify_makcu_reply_stream) {
+    // V27/V29 echo the query; V4.039+ does not. Both identify as MAKCU.
+    const char* replies[2] = { "km.MAKCU\r\n>>> ", "km.version()\r\nkm.MAKCU\r\n>>> " };
+    for (int r = 0; r < 2; r++) {
+        proto_state_t s; proto_init(&s, DEV_MAKCU);
+        parse_log_t log = {0};
+        feed(&s, &log, replies[r], strlen(replies[r]));
+        proto_identity_t id = PROTO_ID_UNKNOWN;
+        for (int i = 0; i < log.count; i++)
+            if (log.kind[i] == PROTO_EV_LINE && proto_identify_line(log.data[i]) != PROTO_ID_UNKNOWN)
+                id = proto_identify_line(log.data[i]);
+        ASSERT_EQ_INT(id, PROTO_ID_MAKCU);
+    }
+}
+
+// ============================================================================
 // Proto init tests
 // ============================================================================
 
@@ -828,6 +991,23 @@ int main(void) {
     run_test_parse_makapi_mixed_with_text_bytewise();
     run_test_parse_makapi_zero_length_and_oversize();
     run_test_parse_text_mode_ignores_0x50();
+
+    printf("\nFerrum:\n");
+    run_test_ferrum_no_transform();
+    run_test_ferrum_legacy_api_no_echo();
+    run_test_ferrum_software_api_echo_and_prompt();
+    run_test_ferrum_legacy_switches_to_prompted_on_prompt();
+    run_test_ferrum_button_callback_prompt_is_not_a_reply();
+    run_test_ferrum_axes_keys_callbacks();
+    run_test_ferrum_catch_xy_format();
+    run_test_ferrum_catch_xy_result();
+    run_test_ferrum_catch_xy_reply_through_parser();
+    run_test_ferrum_baud_format();
+
+    printf("\nIdentification:\n");
+    run_test_version_probe_bytes();
+    run_test_identify_lines();
+    run_test_identify_makcu_reply_stream();
 
     printf("\nProto Init:\n");
     run_test_proto_init_kmbox_ascii();

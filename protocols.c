@@ -46,17 +46,17 @@ static const device_profile_t profiles[DEV_COUNT] = {
         .name           = "Ferrum One",
         .short_name     = "ferrum",
         .device         = DEV_FERRUM,
-        .default_baud   = 2000000,
+        .default_baud   = 115200,    // Legacy API power-up rate; km.baud() to change
         .max_delta      = 127,
-        .has_transform  = true,      // Assumed KMBox-compatible
+        .has_transform  = false,     // not in the Ferrum command list
         .has_bezier     = false,
         .has_moveto     = false,
         .has_binary_v2  = false,
-        .has_streaming  = false,
-        .has_lock       = false,
+        .has_streaming  = true,      // km.buttons(), km.axes(), km.keys() callbacks
+        .has_lock       = true,      // km.lock_m*(), km.catch_xy()
         .has_turbo      = false,
         .has_raw_frame  = false,
-        .min_interval_us = 1000,   // ~1 kHz at 2M baud
+        .min_interval_us = 1500,     // one ~17-byte text move at 115200 baud
     },
     [DEV_MAKCU] = {
         .name           = "MAKCU",
@@ -273,6 +273,99 @@ int proto_fmt_makcu_set_baud(uint8_t* buf, size_t buflen, uint32_t baud) {
     buf[4] = MAKCU_LEGACY_SETBAUD;
     put_le32(&buf[5], baud);
     return 9;
+}
+
+// ============================================================================
+// Device identification
+// ============================================================================
+//
+//   MAKCU:   km.version() -> "km.MAKCU\r\n>>> " (never echoed from V4.039;
+//            V27/V29 echo the command line first)
+//   Ferrum:  Software API "kmbox: Ferrum", Legacy API
+//            "kmbox: 2.0.0 Aug 31 2020 21:49:51" (same as a KMBox)
+
+int proto_fmt_version_probe(uint8_t* buf, size_t buflen) {
+    static const char probe[] = "km.version()\r\n";
+    if (buflen < sizeof(probe) - 1) return -1;
+    memcpy(buf, probe, sizeof(probe) - 1);
+    return (int)(sizeof(probe) - 1);
+}
+
+proto_identity_t proto_identify_line(const char* line) {
+    if (!line) return PROTO_ID_UNKNOWN;
+    size_t len = strlen(line);
+    while (len > 0 && line[len - 1] == ' ') len--;
+    if (len == 8 && memcmp(line, "km.MAKCU", 8) == 0) return PROTO_ID_MAKCU;
+    if (len == 13 && memcmp(line, "kmbox: Ferrum", 13) == 0) return PROTO_ID_FERRUM;
+    if (len >= 6 && memcmp(line, "kmbox:", 6) == 0) return PROTO_ID_KMBOX;
+    return PROTO_ID_UNKNOWN;
+}
+
+const char* proto_identity_name(proto_identity_t id) {
+    switch (id) {
+    case PROTO_ID_MAKCU:  return "MAKCU";
+    case PROTO_ID_FERRUM: return "Ferrum (Software API)";
+    case PROTO_ID_KMBOX:  return "KMBox / Ferrum Legacy API";
+    default:              return "unknown";
+    }
+}
+
+bool proto_identity_matches(device_type_t device, proto_identity_t id) {
+    switch (device) {
+    case DEV_MAKCU:  return id == PROTO_ID_MAKCU;
+    case DEV_FERRUM: return id == PROTO_ID_FERRUM || id == PROTO_ID_KMBOX;
+    case DEV_KMBOX:  return id == PROTO_ID_KMBOX;
+    default:         return false;
+    }
+}
+
+void proto_apply_identity(proto_state_t* state, proto_identity_t id) {
+    if (state->profile->device != DEV_FERRUM) return;
+    if (id == PROTO_ID_FERRUM)      proto_set_prompted(state, true);
+    else if (id == PROTO_ID_KMBOX)  proto_set_prompted(state, false);
+}
+
+// ============================================================================
+// Ferrum helpers
+// ============================================================================
+//
+// Source: Ferrum API reference (ferrumllc.github.io/software_api).
+
+int proto_fmt_ferrum_catch_xy(uint8_t* buf, size_t buflen, int duration_ms, int include_sw) {
+    int n;
+    if (duration_ms < 0 && include_sw < 0) {
+        n = snprintf((char*)buf, buflen, "km.catch_xy()\r\n");
+    } else {
+        // Durations above 1000 ms are treated as 1000 by the device.
+        if (duration_ms < 0 || duration_ms > 1000) duration_ms = 1000;
+        if (include_sw < 0)
+            n = snprintf((char*)buf, buflen, "km.catch_xy(%d)\r\n", duration_ms);
+        else
+            n = snprintf((char*)buf, buflen, "km.catch_xy(%d, %s)\r\n", duration_ms,
+                         include_sw ? "true" : "false");
+    }
+    return (n < 0 || (size_t)n >= buflen) ? -1 : n;
+}
+
+bool proto_parse_ferrum_xy(const char* line, int* x, int* y) {
+    if (!line) return false;
+    char tail = 0;
+    int a, b;
+    // "(x, y)" with optional spaces; nothing may follow the ')'
+    if (sscanf(line, " ( %d , %d %c", &a, &b, &tail) != 3 || tail != ')') return false;
+    size_t len = strlen(line);
+    while (len > 0 && line[len - 1] == ' ') len--;
+    if (len == 0 || line[len - 1] != ')') return false;
+    if (x) *x = a;
+    if (y) *y = b;
+    return true;
+}
+
+int proto_fmt_ferrum_baud(uint8_t* buf, size_t buflen, uint32_t baud) {
+    // CP2102N tops out at 3 Mbaud; the spec recommends not exceeding it.
+    if (baud == 0 || baud > 3000000) return -1;
+    int n = snprintf((char*)buf, buflen, "km.baud(%u)\r\n", (unsigned)baud);
+    return (n < 0 || (size_t)n >= buflen) ? -1 : n;
 }
 
 // ============================================================================
@@ -585,6 +678,16 @@ static const proto_ops_t ops_makcu_text = {
     .reset_parser   = parser_reset,
 };
 
+// Ferrum: KMBox text commands without km.transform, which Ferrum does not list.
+static const proto_ops_t ops_ferrum = {
+    .fmt_move       = ascii_fmt_move,
+    .fmt_button     = ascii_fmt_button,
+    .fmt_scroll     = ascii_fmt_scroll,
+    .fmt_transform  = NULL,
+    .parse_response = parse_stream,
+    .reset_parser   = parser_reset,
+};
+
 static const proto_ops_t ops_makcu_v4 = {
     .fmt_move       = makapi_fmt_move,
     .fmt_button     = makapi_fmt_button,
@@ -613,7 +716,19 @@ void proto_init(proto_state_t* state, device_type_t device) {
     state->profile = &profiles[device];
     state->prompted = true;
     state->type = PROTO_ASCII;
-    state->ops = (device == DEV_MAKCU) ? ops_makcu_text : ops_ascii;
+    if (device == DEV_MAKCU) {
+        state->ops = ops_makcu_text;
+    } else if (device == DEV_FERRUM) {
+        // Direct serial to the Ferrum board is the Legacy API: no echo, so a
+        // result line is the whole reply and setters reply with nothing.
+        // Callbacks still end with ">>> ". proto_apply_identity() switches
+        // to prompted mode for the Software API.
+        state->ops = ops_ferrum;
+        state->prompted = false;
+        state->cb_prompted = true;
+    } else {
+        state->ops = ops_ascii;
+    }
 }
 
 bool proto_init_mode(proto_state_t* state, device_type_t device, proto_type_t type) {

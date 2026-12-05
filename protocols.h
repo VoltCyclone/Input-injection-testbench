@@ -221,7 +221,7 @@ typedef enum {
 
 typedef enum {
     DEV_KMBOX,          // KMBox B/B+ — native ASCII, 2M baud
-    DEV_FERRUM,         // Ferrum One  — KMBox-compatible, 2M baud
+    DEV_FERRUM,         // Ferrum One  — KMBox-compatible text, 115200 baud (Legacy API)
     DEV_MAKCU,          // MAKCU       — ASCII + MAK_API binary, 115200 baud
     DEV_COUNT
 } device_type_t;
@@ -346,6 +346,53 @@ const char*             proto_type_name(proto_type_t type);
  * the new rate. Returns 9, or -1 for an invalid rate or short buffer.
  */
 int                     proto_fmt_makcu_set_baud(uint8_t* buf, size_t buflen, uint32_t baud);
+
+// ─── Device identification (km.version()) ───
+
+typedef enum {
+    PROTO_ID_UNKNOWN,
+    PROTO_ID_MAKCU,         // "km.MAKCU" (MAKCU V4 and legacy)
+    PROTO_ID_FERRUM,        // "kmbox: Ferrum" (Ferrum Software API, echo on)
+    PROTO_ID_KMBOX,         // other "kmbox: ..." (KMBox B+, or Ferrum Legacy API,
+                            // which answers "kmbox: 2.0.0 Aug 31 2020 21:49:51")
+} proto_identity_t;
+
+/** Version probe: "km.version()\r\n". Returns the length or -1. */
+int                     proto_fmt_version_probe(uint8_t* buf, size_t buflen);
+
+/** Classify one reply line (a PROTO_EV_LINE payload). Echo lines give UNKNOWN. */
+proto_identity_t        proto_identify_line(const char* line);
+const char*             proto_identity_name(proto_identity_t id);
+
+/** True if the identity is what the selected device should answer. */
+bool                    proto_identity_matches(device_type_t device, proto_identity_t id);
+
+/**
+ * Adjust reply framing to what the identified device sends. For Ferrum:
+ * PROTO_ID_FERRUM (Software API) has echo and prompts; PROTO_ID_KMBOX is
+ * the Legacy API, without echo. Other devices are unchanged.
+ */
+void                    proto_apply_identity(proto_state_t* state, proto_identity_t id);
+
+/**
+ * Ferrum km.catch_xy([duration_ms[, include_sw]]). Pass duration_ms < 0 to
+ * omit it (device default 1000 ms); values above 1000 are sent as 1000, as
+ * the device would treat them. include_sw: -1 omit, 0 "false", 1 "true".
+ * If include_sw is given without a duration, 1000 is sent.
+ */
+int                     proto_fmt_ferrum_catch_xy(uint8_t* buf, size_t buflen,
+                                                  int duration_ms, int include_sw);
+
+/** Parse a Ferrum "(x, y)" result line, e.g. the km.catch_xy() reply. */
+bool                    proto_parse_ferrum_xy(const char* line, int* x, int* y);
+
+/**
+ * Ferrum Legacy API km.baud(rate): "km.baud(<rate>)\r\n". The device does
+ * not reply; reopen the port at the new rate. Not available through the
+ * Software API. Rates above 3000000 are refused (CP2102N limit, and the
+ * spec's recommended maximum).
+ */
+int                     proto_fmt_ferrum_baud(uint8_t* buf, size_t buflen, uint32_t baud);
 
 /**
  * Tell the parser whether the device ends each reply with the ">>> " prompt.
