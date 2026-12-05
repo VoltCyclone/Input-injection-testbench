@@ -650,6 +650,54 @@ static int serial_open(const char* port, int baud) {
     return fd;
 }
 
+// ── Connect: open, identify (km.version()) and switch baud ──
+
+typedef struct {
+    const char* port;
+    bool        print;
+} link_ctx_t;
+
+static bool link_open(void* c, int baud) {
+    link_ctx_t* l = (link_ctx_t*)c;
+    if (g_serial_fd >= 0) close(g_serial_fd);
+    g_serial_fd = serial_open(l->port, baud);
+    return g_serial_fd >= 0;
+}
+static void link_close(void* c) {
+    (void)c;
+    if (g_serial_fd >= 0) close(g_serial_fd);
+    g_serial_fd = -1;
+}
+static int link_write(void* c, const uint8_t* d, int n) {
+    (void)c;
+    debug_log_hex("TX", d, n);
+    return (int)write(g_serial_fd, d, (size_t)n);
+}
+static int link_read(void* c, uint8_t* b, int n) {
+    (void)c;
+    ssize_t r = read(g_serial_fd, b, (size_t)n);
+    if (r > 0) debug_log_hex("RX", b, (int)r);
+    return r > 0 ? (int)r : 0;
+}
+static uint64_t link_now(void* c) { (void)c; return time_us(); }
+static void link_sleep(void* c, uint32_t us) { (void)c; usleep(us); }
+static void link_log_msg(void* c, const char* msg) {
+    link_ctx_t* l = (link_ctx_t*)c;
+    debug_log_append("CONNECT: %s", msg);
+    if (l->print) printf("  %s\n", msg);
+}
+
+// Open port for g_proto's device, identify it and switch to requested_baud
+// (0 = device default). Sets g_serial_fd. Call before starting the reader.
+static proto_connect_result_t serial_connect(const char* port, int requested_baud, bool print) {
+    link_ctx_t ctx = { port, print };
+    proto_link_t link = { &ctx, link_open, link_close, link_write, link_read,
+                          link_now, link_sleep, link_log_msg };
+    proto_connect_result_t r = proto_connect(&g_proto, &link, requested_baud);
+    if (!r.opened) link_close(&ctx);
+    return r;
+}
+
 static void send_move_traced(int dx, int dy) {
     trace_record_cmd((int16_t)dx, (int16_t)dy);
     if (g_serial_fd < 0) return;
@@ -1862,8 +1910,8 @@ static void test_diag_ease(void) {
         const char* port = [_portCombo.stringValue UTF8String];
         int baud = g_baud_override > 0 ? g_baud_override : g_proto.profile->default_baud;
         debug_log_append("Connecting to %s @ %d baud (%s)...", port, baud, g_proto.profile->name);
-        g_serial_fd = serial_open(port, baud);
-        if (g_serial_fd < 0) {
+        proto_connect_result_t cr = serial_connect(port, g_baud_override, false);
+        if (!cr.opened) {
             _statusLabel.stringValue = [NSString stringWithFormat:@"Failed: %s", strerror(errno)];
             debug_log_append("CONNECT FAILED: %s (errno=%d)", strerror(errno), errno);
             return;
@@ -1872,8 +1920,8 @@ static void test_diag_ease(void) {
         pthread_create(&g_reader_thread, NULL, serial_reader_fn, NULL);
         _connected = YES;
         _connectBtn.title = @"Disconnect";
-        _statusLabel.stringValue = [NSString stringWithFormat:@"Connected: %s @ %d",
-            g_proto.profile->name, baud];
+        _statusLabel.stringValue = [NSString stringWithFormat:@"Connected: %s @ %d (device: %s)",
+            g_proto.profile->name, cr.baud, proto_identity_name(cr.identity)];
         debug_log_append("Connected successfully: fd=%d", g_serial_fd);
     }
 }
@@ -2044,8 +2092,9 @@ int main(int argc, const char* argv[]) {
         int baud = cli_baud > 0 ? cli_baud : g_proto.profile->default_baud;
 
         printf("Opening %s (%s @ %d)...\n", cli_port, g_proto.profile->name, baud);
-        g_serial_fd = serial_open(cli_port, baud);
-        if (g_serial_fd < 0) { perror("open"); trace_dealloc(); return 1; }
+        proto_connect_result_t cr = serial_connect(cli_port, cli_baud, true);
+        if (!cr.opened) { perror("open"); trace_dealloc(); return 1; }
+        printf("Connected at %d baud, device: %s\n", cr.baud, proto_identity_name(cr.identity));
 
         g_reader_running = true;
         pthread_create(&g_reader_thread, NULL, serial_reader_fn, NULL);

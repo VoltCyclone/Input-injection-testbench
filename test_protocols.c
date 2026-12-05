@@ -856,6 +856,176 @@ TEST(identify_makcu_reply_stream) {
 }
 
 // ============================================================================
+// Connect sequence tests (simulated device)
+// ============================================================================
+
+typedef struct {
+    int      dev_baud;          // rate the device listens at
+    const char* reply;          // what it sends for km.version()
+    bool     makcu_switch;      // honours DE AD 05 00 A5 <u32>
+    bool     ferrum_switch;     // honours km.baud(N)
+    int      open_baud;         // rate the host port is open at (0 = closed)
+    int      opens[8];          // rates opened, in order
+    int      nopens;
+    uint8_t  tx[512];           // bytes written while open (all rates)
+    int      ntx;
+    uint8_t  rxq[256];
+    int      nrx;
+    uint64_t now;
+} fake_dev_t;
+
+static bool fake_open(void* c, int baud) {
+    fake_dev_t* f = c;
+    if (f->nopens < 8) f->opens[f->nopens++] = baud;
+    f->open_baud = baud;
+    f->nrx = 0;
+    return true;
+}
+static void fake_close(void* c) { ((fake_dev_t*)c)->open_baud = 0; }
+static int fake_write(void* c, const uint8_t* d, int n) {
+    fake_dev_t* f = c;
+    if (f->ntx + n <= (int)sizeof(f->tx)) { memcpy(f->tx + f->ntx, d, n); f->ntx += n; }
+    if (f->open_baud != f->dev_baud) return n;        // garbage at the wrong rate
+    if (n == 14 && memcmp(d, "km.version()\r\n", 14) == 0 && f->reply) {
+        size_t r = strlen(f->reply);
+        memcpy(f->rxq + f->nrx, f->reply, r); f->nrx += (int)r;
+    } else if (f->makcu_switch && n == 9 && d[0] == 0xDE && d[1] == 0xAD && d[4] == 0xA5) {
+        f->dev_baud = d[5] | (d[6] << 8) | (d[7] << 16) | (d[8] << 24);
+    } else if (f->ferrum_switch && n > 8 && memcmp(d, "km.baud(", 8) == 0) {
+        f->dev_baud = atoi((const char*)d + 8);
+    }
+    return n;
+}
+static int fake_read(void* c, uint8_t* b, int n) {
+    fake_dev_t* f = c;
+    if (f->open_baud != f->dev_baud || f->nrx == 0) return 0;
+    int k = f->nrx < n ? f->nrx : n;
+    memcpy(b, f->rxq, k);
+    memmove(f->rxq, f->rxq + k, f->nrx - k);
+    f->nrx -= k;
+    return k;
+}
+static uint64_t fake_now(void* c) { return ((fake_dev_t*)c)->now; }
+static void fake_sleep(void* c, uint32_t us) { ((fake_dev_t*)c)->now += us; }
+
+static proto_link_t fake_link(fake_dev_t* f) {
+    proto_link_t l = { f, fake_open, fake_close, fake_write, fake_read, fake_now, fake_sleep, NULL };
+    return l;
+}
+
+static int tx_count(const fake_dev_t* f, const void* pat, int n) {
+    int c = 0;
+    for (int i = 0; i + n <= f->ntx; i++) if (memcmp(f->tx + i, pat, n) == 0) c++;
+    return c;
+}
+
+TEST(connect_makcu_default_115200) {
+    fake_dev_t f = { .dev_baud = 115200, .reply = "km.MAKCU\r\n>>> ", .makcu_switch = true };
+    proto_link_t l = fake_link(&f);
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    proto_connect_result_t r = proto_connect(&s, &l, 0);
+    ASSERT(r.opened);
+    ASSERT_EQ_INT(r.baud, 115200);
+    ASSERT_EQ_INT(r.identity, PROTO_ID_MAKCU);
+    ASSERT_EQ_INT(f.nopens, 1);
+    ASSERT_BYTES(f.tx, f.ntx, 'k','m','.','v','e','r','s','i','o','n','(',')','\r','\n');
+}
+
+TEST(connect_makcu_switch_to_4m) {
+    fake_dev_t f = { .dev_baud = 115200, .reply = "km.MAKCU\r\n>>> ", .makcu_switch = true };
+    proto_link_t l = fake_link(&f);
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    proto_connect_result_t r = proto_connect(&s, &l, 4000000);
+    ASSERT_EQ_INT(r.baud, 4000000);
+    ASSERT_EQ_INT(r.identity, PROTO_ID_MAKCU);
+    ASSERT_EQ_INT(f.dev_baud, 4000000);
+    ASSERT_EQ_INT(f.nopens, 2);
+    ASSERT_EQ_INT(f.opens[0], 115200);
+    ASSERT_EQ_INT(f.opens[1], 4000000);
+    const uint8_t frame[] = { 0xDE,0xAD,0x05,0x00,0xA5,0x00,0x09,0x3D,0x00 };
+    ASSERT_EQ_INT(tx_count(&f, frame, sizeof(frame)), 1);
+    ASSERT(f.now >= PROTO_BAUD_SETTLE_US);
+}
+
+TEST(connect_makcu_already_at_4m) {
+    // km.baud is volatile, but a device switched earlier this power cycle is at 4M
+    fake_dev_t f = { .dev_baud = 4000000, .reply = "km.MAKCU\r\n>>> ", .makcu_switch = true };
+    proto_link_t l = fake_link(&f);
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    proto_connect_result_t r = proto_connect(&s, &l, 0);   // wants 115200
+    ASSERT_EQ_INT(f.opens[0], 115200);
+    ASSERT_EQ_INT(f.opens[1], 4000000);
+    ASSERT_EQ_INT(r.baud, 115200);                           // switched back
+    ASSERT_EQ_INT(f.dev_baud, 115200);
+    ASSERT_EQ_INT(r.identity, PROTO_ID_MAKCU);
+    const uint8_t frame[] = { 0xDE,0xAD,0x05,0x00,0xA5,0x00,0xC2,0x01,0x00 };
+    ASSERT_EQ_INT(tx_count(&f, frame, sizeof(frame)), 1);
+}
+
+TEST(connect_makcu_switch_refused_falls_back) {
+    // Firmware before V4.039 rejects the frame: stay at 115200
+    fake_dev_t f = { .dev_baud = 115200, .reply = "km.MAKCU\r\n>>> ", .makcu_switch = false };
+    proto_link_t l = fake_link(&f);
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    proto_connect_result_t r = proto_connect(&s, &l, 4000000);
+    ASSERT_EQ_INT(r.baud, 115200);
+    ASSERT_EQ_INT(r.identity, PROTO_ID_MAKCU);
+    ASSERT_EQ_INT(f.opens[f.nopens - 1], 115200);
+}
+
+TEST(connect_makcu_unsupported_rate_opened_as_asked) {
+    fake_dev_t f = { .dev_baud = 115200, .reply = "km.MAKCU\r\n>>> ", .makcu_switch = true };
+    proto_link_t l = fake_link(&f);
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    proto_connect_result_t r = proto_connect(&s, &l, 921600);
+    ASSERT_EQ_INT(f.nopens, 1);
+    ASSERT_EQ_INT(r.baud, 921600);
+    ASSERT_EQ_INT(r.identity, PROTO_ID_UNKNOWN);
+    ASSERT_EQ_INT(f.dev_baud, 115200);
+}
+
+TEST(connect_no_reply_stays_at_target) {
+    fake_dev_t f = { .dev_baud = 9600, .reply = NULL };
+    proto_link_t l = fake_link(&f);
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    proto_connect_result_t r = proto_connect(&s, &l, 0);
+    ASSERT(r.opened);
+    ASSERT_EQ_INT(r.baud, 115200);
+    ASSERT_EQ_INT(r.identity, PROTO_ID_UNKNOWN);
+    ASSERT_EQ_INT(f.open_baud, 115200);
+}
+
+TEST(connect_ferrum_legacy_switch) {
+    // Legacy API: no echo, km.baud(N) with no reply
+    fake_dev_t f = { .dev_baud = 115200, .reply = "kmbox: 2.0.0 Aug 31 2020 21:49:51\r\n",
+                     .ferrum_switch = true };
+    proto_link_t l = fake_link(&f);
+    proto_state_t s; proto_init(&s, DEV_FERRUM);
+    proto_connect_result_t r = proto_connect(&s, &l, 2000000);
+    ASSERT_EQ_INT(r.baud, 2000000);
+    ASSERT_EQ_INT(r.identity, PROTO_ID_KMBOX);
+    ASSERT(s.prompted == false);
+    const char cmd[] = "km.baud(2000000)\r\n";
+    ASSERT_EQ_INT(tx_count(&f, cmd, sizeof(cmd) - 1), 1);
+}
+
+TEST(connect_ferrum_software_api_sets_prompted) {
+    fake_dev_t f = { .dev_baud = 115200, .reply = "km.version()\r\nkmbox: Ferrum\r\n>>> " };
+    proto_link_t l = fake_link(&f);
+    proto_state_t s; proto_init(&s, DEV_FERRUM);
+    proto_connect_result_t r = proto_connect(&s, &l, 0);
+    ASSERT_EQ_INT(r.identity, PROTO_ID_FERRUM);
+    ASSERT(s.prompted == true);
+    // no km.baud on the Software API's virtual port
+    proto_init(&s, DEV_FERRUM);
+    fake_dev_t g = f; g.ntx = 0; g.nopens = 0; g.dev_baud = 115200;
+    l = fake_link(&g);
+    r = proto_connect(&s, &l, 2000000);
+    ASSERT_EQ_INT(r.baud, 115200);
+    ASSERT_EQ_INT(tx_count(&g, "km.baud(", 8), 0);
+}
+
+// ============================================================================
 // Proto init tests
 // ============================================================================
 
@@ -1008,6 +1178,16 @@ int main(void) {
     run_test_version_probe_bytes();
     run_test_identify_lines();
     run_test_identify_makcu_reply_stream();
+
+    printf("\nConnect:\n");
+    run_test_connect_makcu_default_115200();
+    run_test_connect_makcu_switch_to_4m();
+    run_test_connect_makcu_already_at_4m();
+    run_test_connect_makcu_switch_refused_falls_back();
+    run_test_connect_makcu_unsupported_rate_opened_as_asked();
+    run_test_connect_no_reply_stays_at_target();
+    run_test_connect_ferrum_legacy_switch();
+    run_test_connect_ferrum_software_api_sets_prompted();
 
     printf("\nProto Init:\n");
     run_test_proto_init_kmbox_ascii();

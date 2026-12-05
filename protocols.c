@@ -19,6 +19,7 @@
 #include "protocols.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <strings.h>  // strcasecmp
 
 // ============================================================================
@@ -323,6 +324,141 @@ void proto_apply_identity(proto_state_t* state, proto_identity_t id) {
     if (state->profile->device != DEV_FERRUM) return;
     if (id == PROTO_ID_FERRUM)      proto_set_prompted(state, true);
     else if (id == PROTO_ID_KMBOX)  proto_set_prompted(state, false);
+}
+
+// ============================================================================
+// Connect: probe and baud switching
+// ============================================================================
+
+static void link_log(const proto_link_t* l, const char* fmt, ...) {
+    if (!l->log) return;
+    char msg[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    l->log(l->ctx, msg);
+}
+
+static void probe_cb(const proto_event_t* ev, void* ctx) {
+    proto_identity_t* id = (proto_identity_t*)ctx;
+    if (ev->kind != PROTO_EV_LINE || *id != PROTO_ID_UNKNOWN) return;
+    *id = proto_identify_line((const char*)ev->data);
+}
+
+// Send km.version() on the open port and wait for an identifying line.
+static proto_identity_t probe_open_port(const proto_state_t* s, const proto_link_t* l) {
+    proto_state_t tmp;
+    proto_init_mode(&tmp, s->profile->device, s->type);
+    uint8_t buf[256];
+    while (l->read(l->ctx, buf, sizeof(buf)) > 0) { }   // drop stale input
+
+    int n = proto_fmt_version_probe(buf, sizeof(buf));
+    if (l->write(l->ctx, buf, n) != n) return PROTO_ID_UNKNOWN;
+
+    proto_identity_t id = PROTO_ID_UNKNOWN;
+    uint64_t end = l->now_us(l->ctx) + PROTO_PROBE_TIMEOUT_US;
+    while (id == PROTO_ID_UNKNOWN && l->now_us(l->ctx) < end) {
+        int r = l->read(l->ctx, buf, sizeof(buf));
+        if (r > 0) proto_parse(&tmp, buf, (size_t)r, probe_cb, &id);
+        else       l->sleep_us(l->ctx, 1000);
+    }
+    return id;
+}
+
+static proto_identity_t probe_at(const proto_state_t* s, const proto_link_t* l, int baud,
+                                 bool* opened) {
+    *opened = l->open(l->ctx, baud);
+    if (!*opened) {
+        link_log(l, "open at %d baud failed", baud);
+        return PROTO_ID_UNKNOWN;
+    }
+    proto_identity_t id = probe_open_port(s, l);
+    link_log(l, "km.version() at %d baud: %s", baud, proto_identity_name(id));
+    return id;
+}
+
+// Bytes that switch the device to baud, or -1 if it cannot be switched.
+static int fmt_baud_switch(const proto_state_t* s, proto_identity_t id,
+                           uint8_t* buf, size_t buflen, int baud) {
+    switch (s->profile->device) {
+    case DEV_MAKCU:
+        return proto_fmt_makcu_set_baud(buf, buflen, (uint32_t)baud);
+    case DEV_FERRUM:
+        // km.baud exists on the Legacy API only; the Software API port is virtual.
+        if (id != PROTO_ID_KMBOX) return -1;
+        return proto_fmt_ferrum_baud(buf, buflen, (uint32_t)baud);
+    default:
+        return -1;   // no documented baud command for KMBox here
+    }
+}
+
+static proto_connect_result_t connect_done(proto_state_t* s, bool opened, int baud,
+                                           proto_identity_t id) {
+    proto_reset(s);
+    proto_apply_identity(s, id);
+    proto_connect_result_t r = { opened, baud, id };
+    return r;
+}
+
+proto_connect_result_t proto_connect(proto_state_t* s, const proto_link_t* l,
+                                     int requested_baud) {
+    const device_profile_t* p = s->profile;
+    int target = requested_baud > 0 ? requested_baud : p->default_baud;
+    bool makcu = (p->device == DEV_MAKCU);
+    bool opened = false;
+
+    if (makcu && target != 115200 && target != 4000000) {
+        link_log(l, "MAKCU V4 supports only 115200 and 4000000 baud; trying %d anyway", target);
+        proto_identity_t id = probe_at(s, l, target, &opened);
+        return connect_done(s, opened, target, id);
+    }
+
+    // Candidate rates, without duplicates.
+    int rates[3], nrates = 0;
+    int cand[3] = { p->default_baud, target, makcu ? (p->default_baud == 115200 ? 4000000 : 115200) : 0 };
+    for (int i = 0; i < 3; i++) {
+        bool dup = (cand[i] <= 0);
+        for (int j = 0; j < nrates && !dup; j++) dup = (rates[j] == cand[i]);
+        if (!dup) rates[nrates++] = cand[i];
+    }
+
+    int found_rate = 0;
+    proto_identity_t id = PROTO_ID_UNKNOWN;
+    for (int i = 0; i < nrates && id == PROTO_ID_UNKNOWN; i++) {
+        id = probe_at(s, l, rates[i], &opened);
+        if (id != PROTO_ID_UNKNOWN) found_rate = rates[i];
+    }
+
+    if (id == PROTO_ID_UNKNOWN) {
+        link_log(l, "no km.version() reply; staying at %d baud", target);
+        opened = l->open(l->ctx, target);
+        return connect_done(s, opened, target, id);
+    }
+    if (!proto_identity_matches(p->device, id))
+        link_log(l, "warning: %s selected but the device says %s", p->name,
+                 proto_identity_name(id));
+    if (found_rate == target)
+        return connect_done(s, opened, target, id);
+
+    uint8_t buf[32];
+    int n = fmt_baud_switch(s, id, buf, sizeof(buf), target);
+    if (n < 0) {
+        link_log(l, "cannot switch %s to %d baud; staying at %d", proto_identity_name(id),
+                 target, found_rate);
+        return connect_done(s, opened, found_rate, id);
+    }
+    link_log(l, "switching baud %d -> %d", found_rate, target);
+    l->write(l->ctx, buf, n);
+    l->sleep_us(l->ctx, PROTO_BAUD_SETTLE_US);
+
+    proto_identity_t id2 = probe_at(s, l, target, &opened);
+    if (id2 != PROTO_ID_UNKNOWN)
+        return connect_done(s, opened, target, id2);
+
+    link_log(l, "no reply at %d baud; going back to %d", target, found_rate);
+    id2 = probe_at(s, l, found_rate, &opened);
+    return connect_done(s, opened, found_rate, id2);
 }
 
 // ============================================================================

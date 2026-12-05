@@ -627,8 +627,8 @@ static void on_connect_clicked(GtkButton* btn, gpointer data) {
     const char* port = gtk_entry_get_text(GTK_ENTRY(gtk_bin_get_child(GTK_BIN(g_combo_port))));
     int baud = g_baud_override > 0 ? g_baud_override : g_proto.profile->default_baud;
     debug_log_append("Connecting to %s @ %d baud (%s)...", port, baud, g_proto.profile->name);
-    g_serial_fd = plat_serial_open(port, baud);
-    if (g_serial_fd == PLAT_SERIAL_INVALID) {
+    proto_connect_result_t cr = serial_connect(port, g_baud_override, false);
+    if (!cr.opened) {
         char msg[256];
         snprintf(msg, sizeof(msg), "Failed: %s", strerror(errno));
         gtk_label_set_text(GTK_LABEL(g_label_status), msg);
@@ -640,7 +640,8 @@ static void on_connect_clicked(GtkButton* btn, gpointer data) {
     gtk_button_set_label(btn, "Disconnect");
 
     char msg[256];
-    snprintf(msg, sizeof(msg), "Connected: %s @ %d", g_proto.profile->name, baud);
+    snprintf(msg, sizeof(msg), "Connected: %s @ %d (device: %s)", g_proto.profile->name,
+             cr.baud, proto_identity_name(cr.identity));
     gtk_label_set_text(GTK_LABEL(g_label_status), msg);
     debug_log_append("Connected successfully: fd=%d", g_serial_fd);
 }
@@ -1022,8 +1023,9 @@ int main(int argc, char* argv[]) {
         int baud = cli_baud > 0 ? cli_baud : g_proto.profile->default_baud;
 
         printf("Opening %s (%s @ %d)...\n", cli_port, g_proto.profile->name, baud);
-        g_serial_fd = plat_serial_open(cli_port, baud);
-        if (g_serial_fd == PLAT_SERIAL_INVALID) { perror("open"); trace_dealloc(); return 1; }
+        proto_connect_result_t cr = serial_connect(cli_port, cli_baud, true);
+        if (!cr.opened) { perror("open"); trace_dealloc(); return 1; }
+        printf("Connected at %d baud, device: %s\n", cr.baud, proto_identity_name(cr.identity));
 
         serial_reader_start();
 

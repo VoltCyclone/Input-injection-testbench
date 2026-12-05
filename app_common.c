@@ -795,6 +795,52 @@ void cli_print_results(const char* test_name) {
            (long long)g_stat_sent, (long long)g_stat_ok, (long long)g_stat_err);
 }
 
+// ── Connect: open, identify (km.version()) and switch baud ──
+
+typedef struct {
+    const char* port;
+    bool        print;
+} link_ctx_t;
+
+static bool link_open(void* c, int baud) {
+    link_ctx_t* l = (link_ctx_t*)c;
+    if (g_serial_fd != PLAT_SERIAL_INVALID) plat_serial_close(g_serial_fd);
+    g_serial_fd = plat_serial_open(l->port, baud);
+    return g_serial_fd != PLAT_SERIAL_INVALID;
+}
+static void link_close(void* c) {
+    (void)c;
+    if (g_serial_fd != PLAT_SERIAL_INVALID) plat_serial_close(g_serial_fd);
+    g_serial_fd = PLAT_SERIAL_INVALID;
+}
+static int link_write(void* c, const uint8_t* d, int n) {
+    (void)c;
+    debug_log_tx(d, n);
+    return plat_serial_write(g_serial_fd, d, n);
+}
+static int link_read(void* c, uint8_t* b, int n) {
+    (void)c;
+    int r = plat_serial_read(g_serial_fd, b, n);
+    if (r > 0) debug_log_rx(b, r);
+    return r;
+}
+static uint64_t link_now(void* c) { (void)c; return plat_time_us(); }
+static void link_sleep(void* c, uint32_t us) { (void)c; plat_usleep(us); }
+static void link_log_msg(void* c, const char* msg) {
+    link_ctx_t* l = (link_ctx_t*)c;
+    debug_log_append("CONNECT: %s", msg);
+    if (l->print) printf("  %s\n", msg);
+}
+
+proto_connect_result_t serial_connect(const char* port, int requested_baud, bool print) {
+    link_ctx_t ctx = { port, print };
+    proto_link_t link = { &ctx, link_open, link_close, link_write, link_read,
+                          link_now, link_sleep, link_log_msg };
+    proto_connect_result_t r = proto_connect(&g_proto, &link, requested_baud);
+    if (!r.opened) link_close(&ctx);
+    return r;
+}
+
 bool cli_init_proto(device_type_t device, const char* wire) {
     proto_type_t type = PROTO_ASCII;
     if (wire) {

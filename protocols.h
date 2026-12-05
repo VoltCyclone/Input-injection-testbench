@@ -374,6 +374,53 @@ bool                    proto_identity_matches(device_type_t device, proto_ident
  */
 void                    proto_apply_identity(proto_state_t* state, proto_identity_t id);
 
+// ─── Connect: probe and baud switching ───
+
+/**
+ * Serial I/O the connect sequence needs. open() (re)opens the port at a
+ * rate, closing it first if it is open. read() must not block for long and
+ * returns 0 when nothing is waiting. log may be NULL.
+ */
+typedef struct {
+    void*    ctx;
+    bool     (*open)(void* ctx, int baud);
+    void     (*close)(void* ctx);
+    int      (*write)(void* ctx, const uint8_t* data, int len);
+    int      (*read)(void* ctx, uint8_t* buf, int len);
+    uint64_t (*now_us)(void* ctx);
+    void     (*sleep_us)(void* ctx, uint32_t us);
+    void     (*log)(void* ctx, const char* msg);
+} proto_link_t;
+
+typedef struct {
+    bool             opened;     // the port is open
+    int              baud;       // rate the port is open at
+    proto_identity_t identity;   // what answered km.version(), or UNKNOWN
+} proto_connect_result_t;
+
+#define PROTO_PROBE_TIMEOUT_US   300000u
+#define PROTO_BAUD_SETTLE_US      20000u
+
+/**
+ * Open the port, identify the device with km.version(), and switch baud.
+ *
+ * Rates probed, in order: the device's power-up rate, the requested rate,
+ * and for MAKCU the other of 115200 / 4000000 (the spec says to probe both;
+ * km.baud is not persisted, so a device switched earlier may still be at
+ * 4000000). When the device answers at a rate other than the requested
+ * one, the switch command is sent (MAKCU: DE AD 05 00 A5 <u32>; Ferrum
+ * Legacy API: km.baud(rate)), the port is reopened at the requested rate
+ * and the device is probed again. If it does not answer, the port is put
+ * back at the rate that worked.
+ *
+ * MAKCU rates other than 115200 and 4000000 are not supported by V4; they
+ * are opened as asked, with a warning in the log. If nothing answers, the
+ * port is left open at the requested rate with identity UNKNOWN.
+ * On return the parser in state is reset and proto_apply_identity() has run.
+ */
+proto_connect_result_t  proto_connect(proto_state_t* state, const proto_link_t* link,
+                                      int requested_baud);
+
 /**
  * Ferrum km.catch_xy([duration_ms[, include_sw]]). Pass duration_ms < 0 to
  * omit it (device default 1000 ms); values above 1000 are sent as 1000, as
