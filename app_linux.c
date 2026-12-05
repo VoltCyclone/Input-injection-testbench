@@ -1001,11 +1001,13 @@ int main(int argc, char* argv[]) {
     const char* cli_proto_name = "kmbox";
     const char* cli_test = NULL;
     int cli_baud = 0;
+    const char* cli_wire = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]); trace_dealloc(); return 0;
         }
+        if (!strcmp(argv[i], "--wire") && i+1 < argc) { cli_wire = argv[++i]; continue; }
         if (!strcmp(argv[i], "--port") && i+1 < argc)  cli_port = argv[++i];
         else if (!strcmp(argv[i], "--proto") && i+1 < argc) cli_proto_name = argv[++i];
         else if (!strcmp(argv[i], "--test") && i+1 < argc)  cli_test = argv[++i];
@@ -1014,7 +1016,9 @@ int main(int argc, char* argv[]) {
 
     if (cli_test && cli_port) {
         /* CLI mode */
-        proto_init(&g_proto, device_from_name(cli_proto_name));
+        if (!cli_init_proto(device_from_name(cli_proto_name), cli_wire)) {
+            trace_dealloc(); return 1;
+        }
         int baud = cli_baud > 0 ? cli_baud : g_proto.profile->default_baud;
 
         printf("Opening %s (%s @ %d)...\n", cli_port, g_proto.profile->name, baud);

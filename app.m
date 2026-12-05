@@ -1994,9 +1994,11 @@ static void print_usage(const char* prog) {
     printf("  %s [options]                CLI test mode\n\n", prog);
     printf("Options:\n");
     printf("  --port PATH     Serial port (required for CLI)\n");
-    printf("  --proto NAME    Protocol: kmbox, ferrum, macku (default: kmbox)\n");
+    printf("  --proto NAME    Protocol: kmbox, ferrum, makcu (default: kmbox)\n");
     printf("  --test NAME     Test to run (see list below)\n");
     printf("  --baud RATE     Override baud rate\n");
+    printf("  --wire NAME     MAKCU wire format: text (default), mak-api (V4 binary),\n");
+    printf("                  v2 (legacy 0x50 binary, V3.x firmware)\n");
     printf("  --help          Show this help\n\n");
     printf("Tests: ");
     for (int i = 0; all_tests[i].name; i++)
@@ -2009,11 +2011,13 @@ int main(int argc, const char* argv[]) {
     const char* cli_proto = "kmbox";
     const char* cli_test = NULL;
     int cli_baud = 0;
+    const char* cli_wire = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]); return 0;
         }
+        if (!strcmp(argv[i], "--wire") && i+1 < argc) { cli_wire = argv[++i]; continue; }
         if (!strcmp(argv[i], "--port") && i+1 < argc)  cli_port = argv[++i];
         else if (!strcmp(argv[i], "--proto") && i+1 < argc) cli_proto = argv[++i];
         else if (!strcmp(argv[i], "--test") && i+1 < argc)  cli_test = argv[++i];
@@ -2026,7 +2030,17 @@ int main(int argc, const char* argv[]) {
 
     if (cli_test && cli_port) {
         // CLI mode: run test and exit
-        proto_init(&g_proto, device_from_name(cli_proto));
+        device_type_t dev = device_from_name(cli_proto);
+        proto_type_t wire = cli_wire ? proto_type_from_name(cli_wire) : PROTO_ASCII;
+        if (wire == PROTO_COUNT) {
+            fprintf(stderr, "Unknown wire format: %s (use text, mak-api or v2)\n", cli_wire);
+            trace_dealloc(); return 1;
+        }
+        if (!proto_init_mode(&g_proto, dev, wire)) {
+            fprintf(stderr, "%s does not support the %s wire format\n",
+                    proto_get_profile(dev)->name, proto_type_name(wire));
+            trace_dealloc(); return 1;
+        }
         int baud = cli_baud > 0 ? cli_baud : g_proto.profile->default_baud;
 
         printf("Opening %s (%s @ %d)...\n", cli_port, g_proto.profile->name, baud);

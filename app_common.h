@@ -135,6 +135,9 @@ void serial_reader_stop(void);
 void cli_print_results(const char* test_name);
 void print_usage(const char* prog);
 
+/** Initialise g_proto for the CLI. wire may be NULL (text). Prints and returns false on error. */
+bool cli_init_proto(device_type_t device, const char* wire);
+
 // ============================================================================
 // Debug Log Ring Buffer
 // ============================================================================

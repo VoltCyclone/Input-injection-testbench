@@ -8,11 +8,11 @@
  * Three devices, two protocol families:
  *
  * ┌──────────────────────────────────────────────────────────────────┐
- * │ Device       │ ASCII (Legacy) │ Binary (V2)  │ Default Baud     │
+ * │ Device       │ ASCII (text)   │ Binary       │ Default Baud     │
  * ├──────────────┼────────────────┼──────────────┼──────────────────┤
  * │ KMBox B+     │ ✓ (native)     │ ✗            │ 2,000,000        │
  * │ Ferrum One   │ ✓ (compatible) │ ✗            │ 2,000,000        │
- * │ MAKCU        │ ✓ (compatible) │ ✓ (native)   │ 115,200          │
+ * │ MAKCU        │ ✓ (default)    │ ✓ MAK_API/V2 │ 115,200          │
  * └──────────────────────────────────────────────────────────────────┘
  *
  * Ferrum One is a KMBox B+ Pro drop-in replacement — same text protocol,
@@ -168,30 +168,35 @@
  *   km.hs(0|1)          USB high-speed compat mode (MAKCU, persistent)
  *   km.help()           List available commands
  *
- * ─── MAKCU V2 Binary Protocol ──────────────────────────────────────
+ * ─── MAKCU binary protocols ────────────────────────────────────────
  *
- * Lower-latency binary framing. MAKCU-only.
+ * MAKCU accepts text and binary frames on the same port. The default is
+ * text, which every MAKCU firmware accepts; select a binary format with
+ * proto_init_mode() (CLI: --wire).
  *
- *   TX frame:  [0x50] [CMD] [LEN_LO] [LEN_HI] [PAYLOAD...]
- *   RX setter: [0x50] [CMD] [LEN_LO] [LEN_HI] [0x00=OK | 0x01=ERR]
- *   RX getter: [0x50] [CMD] [LEN_LO] [LEN_HI] [data...]
+ * V4 MAK_API (current firmware, PROTO_MAKCU_V4)
+ *   Source: makcu.com/api/versions, MAK_API binary reference
+ *   TX:        DE AD <LEN:u16 LE> <CMD> <PAYLOAD[LEN]>   (LEN excludes CMD)
+ *   SET:       no reply when accepted
+ *   Rejected:  DE AD 01 00 <CMD> FF
+ *   GET:       DE AD <LEN> <CMD> <RESULT>
+ *     0x11..0x15  LEFT, RIGHT, MIDDLE, SIDE1, SIDE2   state:u8 (0/1)
+ *     0x18        MOVE                                x:i16 y:i16
+ *     0x19        WHEEL                               delta:i16
  *
- *   All multi-byte values are little-endian.
+ * Legacy V2 binary (V3.x firmware, PROTO_MAKCU_V2)
+ *   Source: makcu.com/en/api, V2 API (Binary)
+ *   TX:        [0x50] [CMD] [LEN_LO] [LEN_HI] [PAYLOAD...]
+ *   RX setter: [0x50] [CMD] [01 00] [0x00=OK | 0x01=ERR]
+ *     0x08 left, 0x11 right, 0x0A middle, 0x12 side1, 0x13 side2  state:u8 (0/1/2)
+ *     0x0D move   x:i16 y:i16 segments:u8 cx1:i8 cy1:i8
+ *     0x18 wheel  delta:i8
+ *     0xB1 baud   rate:u32 (persistent)
  *
- *   Known command bytes (from MAKCU API docs v3.9):
- *     0x08  left(state)          state: u8 (0/1/2)
- *     0x0A  middle(state)        state: u8 (0/1/2)
- *     0x11  right(state)         state: u8 (0/1/2)
- *     0x12  side1(state)         state: u8 (0/1/2)
- *     0x13  side2(state)         state: u8 (0/1/2)
- *     0xB1  baud(rate)           rate: u32 LE
- *
- *   Binary move/mo command bytes are not yet documented in the public
- *   MAKCU API reference. Use the ASCII km.move() protocol for mouse
- *   movement — it works on all devices including MAKCU.
- *
- *   Legacy baud frame (also supported on MAKCU):
- *     [0xDE] [0xAD] [LEN_LO] [LEN_HI] [0xA5] [baud_LE32]
+ * Baud (V4: only 115200 and 4000000; power-up rate 115200)
+ *   Legacy set-baud frame: DE AD 05 00 A5 <baud:u32 LE>, e.g.
+ *   DE AD 05 00 A5 00 C2 01 00 for 115200. Not persisted. Send it at the
+ *   current rate, then reopen the port at the new rate. Usable from V4.039.
  *
  * ═══════════════════════════════════════════════════════════════════════
  */
@@ -208,15 +213,16 @@
 // ============================================================================
 
 typedef enum {
-    PROTO_ASCII,        // Text protocol (km.move(), etc.) — all devices
-    PROTO_MAKCU_BIN,    // MAKCU V2 binary (0x50 framing) — MAKCU only
+    PROTO_ASCII,        // Text protocol (km.move(), etc.) — all devices, default
+    PROTO_MAKCU_V4,     // MAKCU V4 MAK_API binary (DE AD framing)
+    PROTO_MAKCU_V2,     // MAKCU legacy V2 binary (0x50 framing), V3.x firmware
     PROTO_COUNT
 } proto_type_t;
 
 typedef enum {
     DEV_KMBOX,          // KMBox B/B+ — native ASCII, 2M baud
     DEV_FERRUM,         // Ferrum One  — KMBox-compatible, 2M baud
-    DEV_MAKCU,          // MAKCU       — ASCII + binary V2, 115200 baud
+    DEV_MAKCU,          // MAKCU       — ASCII + MAK_API binary, 115200 baud
     DEV_COUNT
 } device_type_t;
 
@@ -271,11 +277,12 @@ typedef struct {
     const char*   short_name;     // "kmbox", "ferrum", "makcu"
     device_type_t device;
     int           default_baud;
-    int16_t       max_delta;      // Max single-axis delta (127 for HID)
+    int16_t       max_delta;      // Max single-axis delta per move command
     bool          has_transform;  // km.transform()
     bool          has_bezier;     // Bézier curve moves
     bool          has_moveto;     // km.moveto()
-    bool          has_binary_v2;  // MAKCU V2 binary frames
+    bool          has_mak_api;    // MAKCU V4 MAK_API binary frames (DE AD)
+    bool          has_binary_v2;  // MAKCU legacy V2 binary frames (0x50)
     bool          has_streaming;  // Mouse/button/axis streaming
     bool          has_lock;       // Button/axis locking
     bool          has_turbo;      // Rapid-fire mode
@@ -320,6 +327,25 @@ struct proto_state {
 // ============================================================================
 
 void                    proto_init(proto_state_t* state, device_type_t device);
+
+/**
+ * Initialise with an explicit wire protocol. PROTO_MAKCU_V4 and
+ * PROTO_MAKCU_V2 are MAKCU only. Returns false (and leaves the device's
+ * default protocol in place) when the device does not support the type.
+ */
+bool                    proto_init_mode(proto_state_t* state, device_type_t device,
+                                        proto_type_t type);
+
+/** "text", "mak-api", "v2" (and a few aliases) -> type. Returns PROTO_COUNT if unknown. */
+proto_type_t            proto_type_from_name(const char* name);
+const char*             proto_type_name(proto_type_t type);
+
+/**
+ * MAKCU set-baud frame: DE AD 05 00 A5 <baud u32 LE>. Only 115200 and
+ * 4000000 are valid. Send it at the current rate, then reopen the port at
+ * the new rate. Returns 9, or -1 for an invalid rate or short buffer.
+ */
+int                     proto_fmt_makcu_set_baud(uint8_t* buf, size_t buflen, uint32_t baud);
 
 /**
  * Tell the parser whether the device ends each reply with the ">>> " prompt.

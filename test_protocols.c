@@ -155,7 +155,9 @@ TEST(profile_ferrum) {
 TEST(profile_makcu) {
     const device_profile_t* p = proto_get_profile(DEV_MAKCU);
     ASSERT_STR_EQ(p->short_name, "makcu");
-    ASSERT_EQ_INT(p->default_baud, 921600);
+    ASSERT_EQ_INT(p->default_baud, 115200);   // V4 spec: 115200 or 4000000
+    ASSERT_EQ_INT(p->max_delta, 32767);
+    ASSERT(p->has_mak_api == true);
     ASSERT(p->has_transform == false);
     ASSERT(p->has_bezier == true);
     ASSERT(p->has_moveto == true);
@@ -469,7 +471,7 @@ TEST(parse_button_callback_mask_bytes) {
 TEST(parse_v2_frames_and_text) {
     // Legacy V2: setter status frames [50 CMD 01 00 status], text in between
     proto_state_t s; proto_init(&s, DEV_MAKCU);
-    s.type = PROTO_MAKCU_BIN;
+    ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V2));
     parse_log_t log = {0};
     const uint8_t in[] = { 0x50,0x08,0x01,0x00,0x00,  'E','R','R','\r','\n','>','>','>',' ',
                            0x50,0x11,0x01,0x00,0x01,  0x50,0xB1,0x04,0x00,0x00,0xC2,0x01,0x00 };
@@ -487,7 +489,7 @@ TEST(parse_v2_frames_and_text) {
 
 TEST(parse_v2_oversized_length_resyncs) {
     proto_state_t s; proto_init(&s, DEV_MAKCU);
-    s.type = PROTO_MAKCU_BIN;
+    ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V2));
     parse_log_t log = {0};
     const uint8_t in[] = { 0x50,0x08,0xFF,0xFF, '1','\r','\n','>','>','>',' ' };
     feed(&s, &log, in, sizeof(in));
@@ -496,83 +498,198 @@ TEST(parse_v2_oversized_length_resyncs) {
 }
 
 // ============================================================================
-// MAKCU binary format tests
+// MAKCU format tests
 // ============================================================================
 
-TEST(makcu_bin_fmt_move_falls_back_to_ascii) {
-    // MAKCU binary move is undocumented; uses short ASCII .move() (no km prefix)
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
+TEST(makcu_default_is_v4_text) {
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    ASSERT_EQ_INT(s.type, PROTO_ASCII);
     uint8_t buf[64];
-    int len = proto_fmt_move(&s, buf, sizeof(buf), 10, -5);
-    ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, ".move(10,-5)\r\n");
+    int n = proto_fmt_move(&s, buf, sizeof(buf), 10, -5);
+    ASSERT_BYTES(buf, n, 'k','m','.','m','o','v','e','(','1','0',',','-','5',')','\r','\n');
+    n = proto_fmt_button(&s, buf, sizeof(buf), "left", 1);
+    ASSERT_STR_EQ((char*)buf, "km.left(1)\r\n");
+    n = proto_fmt_scroll(&s, buf, sizeof(buf), -1);
+    ASSERT_STR_EQ((char*)buf, "km.wheel(-1)\r\n");
 }
 
-TEST(makcu_bin_fmt_button_left) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    uint8_t buf[64];
-    int len = proto_fmt_button(&s, buf, sizeof(buf), "left", 1);
-    ASSERT_EQ_INT(len, 5);  // [0x50][CMD][LEN_LO][LEN_HI][state]
-    ASSERT_EQ_INT(buf[0], 0x50);
-    ASSERT_EQ_INT(buf[1], 0x08);  // MAKCU_CMD_LEFT
-    ASSERT_EQ_INT(buf[2], 1);     // payload length low
-    ASSERT_EQ_INT(buf[3], 0);     // payload length high
-    ASSERT_EQ_INT(buf[4], 1);     // state = down
+TEST(makapi_fmt_move) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    uint8_t buf[16];
+    int n = proto_fmt_move(&s, buf, sizeof(buf), 10, -5);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x04,0x00, 0x18, 0x0A,0x00, 0xFB,0xFF);
+    n = proto_fmt_move(&s, buf, sizeof(buf), -32768, 32767);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x04,0x00, 0x18, 0x00,0x80, 0xFF,0x7F);
+    n = proto_fmt_move(&s, buf, 8, 1, 1);           // needs 9 bytes
+    ASSERT_EQ_INT(n, -1);
 }
 
-TEST(makcu_bin_fmt_button_right) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    uint8_t buf[64];
-    int len = proto_fmt_button(&s, buf, sizeof(buf), "right", 0);
-    ASSERT_EQ_INT(len, 5);
-    ASSERT_EQ_INT(buf[1], 0x11);  // MAKCU_CMD_RIGHT
-    ASSERT_EQ_INT(buf[4], 0);     // state = release
+TEST(makapi_fmt_buttons) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    uint8_t buf[16];
+    int n = proto_fmt_button(&s, buf, sizeof(buf), "left", 1);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x01,0x00, 0x11, 0x01);
+    n = proto_fmt_button(&s, buf, sizeof(buf), "right", 0);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x01,0x00, 0x12, 0x00);
+    n = proto_fmt_button(&s, buf, sizeof(buf), "middle", 1);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x01,0x00, 0x13, 0x01);
+    n = proto_fmt_button(&s, buf, sizeof(buf), "side1", 1);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x01,0x00, 0x14, 0x01);
+    n = proto_fmt_button(&s, buf, sizeof(buf), "SIDE2", 0);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x01,0x00, 0x15, 0x00);
+    // binary button state is 0 or 1; unknown names are refused
+    ASSERT_EQ_INT(proto_fmt_button(&s, buf, sizeof(buf), "left", 2), -1);
+    ASSERT_EQ_INT(proto_fmt_button(&s, buf, sizeof(buf), "unknown_btn", 1), -1);
 }
 
-TEST(makcu_bin_fmt_button_middle) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    uint8_t buf[64];
-    int len = proto_fmt_button(&s, buf, sizeof(buf), "middle", 2);
-    ASSERT_EQ_INT(len, 5);
-    ASSERT_EQ_INT(buf[1], 0x0A);  // MAKCU_CMD_MIDDLE
-    ASSERT_EQ_INT(buf[4], 2);     // state = silent_release
+TEST(makapi_fmt_wheel) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    uint8_t buf[16];
+    int n = proto_fmt_scroll(&s, buf, sizeof(buf), 1);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x02,0x00, 0x19, 0x01,0x00);
+    n = proto_fmt_scroll(&s, buf, sizeof(buf), -1);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x02,0x00, 0x19, 0xFF,0xFF);
+    ASSERT_EQ_INT(proto_fmt_transform(&s, buf, sizeof(buf), 0, 0, true), -1);
 }
 
-TEST(makcu_bin_fmt_button_side) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    uint8_t buf[64];
-
-    int len = proto_fmt_button(&s, buf, sizeof(buf), "side1", 1);
-    ASSERT_EQ_INT(len, 5);
-    ASSERT_EQ_INT(buf[1], 0x12);  // MAKCU_CMD_SIDE1
-
-    len = proto_fmt_button(&s, buf, sizeof(buf), "side2", 1);
-    ASSERT_EQ_INT(len, 5);
-    ASSERT_EQ_INT(buf[1], 0x13);  // MAKCU_CMD_SIDE2
+TEST(makcu_v2_fmt_move) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V2));
+    uint8_t buf[16];
+    int n = proto_fmt_move(&s, buf, sizeof(buf), 10, -5);
+    ASSERT_BYTES(buf, n, 0x50, 0x0D, 0x07,0x00, 0x0A,0x00, 0xFB,0xFF, 0x01, 0x00, 0x00);
 }
 
-TEST(makcu_bin_fmt_button_unknown_falls_back_to_ascii) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    uint8_t buf[64];
-    int len = proto_fmt_button(&s, buf, sizeof(buf), "unknown_btn", 1);
-    ASSERT(len > 0);
-    // Should fall back to ASCII format
-    ASSERT_STR_EQ((char*)buf, "km.unknown_btn(1)\r\n");
+TEST(makcu_v2_fmt_buttons) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V2));
+    uint8_t buf[16];
+    int n = proto_fmt_button(&s, buf, sizeof(buf), "left", 1);
+    ASSERT_BYTES(buf, n, 0x50, 0x08, 0x01,0x00, 0x01);
+    n = proto_fmt_button(&s, buf, sizeof(buf), "right", 0);
+    ASSERT_BYTES(buf, n, 0x50, 0x11, 0x01,0x00, 0x00);
+    n = proto_fmt_button(&s, buf, sizeof(buf), "middle", 2);
+    ASSERT_BYTES(buf, n, 0x50, 0x0A, 0x01,0x00, 0x02);
+    n = proto_fmt_button(&s, buf, sizeof(buf), "side1", 1);
+    ASSERT_BYTES(buf, n, 0x50, 0x12, 0x01,0x00, 0x01);
+    n = proto_fmt_button(&s, buf, sizeof(buf), "side2", 1);
+    ASSERT_BYTES(buf, n, 0x50, 0x13, 0x01,0x00, 0x01);
+    ASSERT_EQ_INT(proto_fmt_button(&s, buf, sizeof(buf), "unknown_btn", 1), -1);
 }
 
-TEST(makcu_bin_fmt_scroll_falls_back_to_ascii) {
+TEST(makcu_v2_fmt_wheel) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V2));
+    uint8_t buf[16];
+    int n = proto_fmt_scroll(&s, buf, sizeof(buf), -1);
+    ASSERT_BYTES(buf, n, 0x50, 0x18, 0x01,0x00, 0xFF);
+}
+
+TEST(makcu_set_baud_frame) {
+    uint8_t buf[16];
+    int n = proto_fmt_makcu_set_baud(buf, sizeof(buf), 115200);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x05,0x00, 0xA5, 0x00,0xC2,0x01,0x00);   // spec example
+    n = proto_fmt_makcu_set_baud(buf, sizeof(buf), 4000000);
+    ASSERT_BYTES(buf, n, 0xDE,0xAD, 0x05,0x00, 0xA5, 0x00,0x09,0x3D,0x00);
+    ASSERT_EQ_INT(proto_fmt_makcu_set_baud(buf, sizeof(buf), 921600), -1);
+    ASSERT_EQ_INT(proto_fmt_makcu_set_baud(buf, sizeof(buf), 2000000), -1);
+    ASSERT_EQ_INT(proto_fmt_makcu_set_baud(buf, 8, 115200), -1);
+}
+
+TEST(makcu_modes_rejected_on_other_devices) {
     proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    uint8_t buf[64];
-    int len = proto_fmt_scroll(&s, buf, sizeof(buf), 1);
-    ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.wheel(1)\r\n");
+    ASSERT(!proto_init_mode(&s, DEV_KMBOX, PROTO_MAKCU_V4));
+    ASSERT_EQ_INT(s.type, PROTO_ASCII);
+    ASSERT(!proto_init_mode(&s, DEV_FERRUM, PROTO_MAKCU_V2));
+    ASSERT_EQ_INT(s.type, PROTO_ASCII);
+    ASSERT(proto_init_mode(&s, DEV_FERRUM, PROTO_ASCII));
+}
+
+TEST(proto_type_names) {
+    ASSERT_EQ_INT(proto_type_from_name("text"), PROTO_ASCII);
+    ASSERT_EQ_INT(proto_type_from_name("mak-api"), PROTO_MAKCU_V4);
+    ASSERT_EQ_INT(proto_type_from_name("V4"), PROTO_MAKCU_V4);
+    ASSERT_EQ_INT(proto_type_from_name("v2"), PROTO_MAKCU_V2);
+    ASSERT_EQ_INT(proto_type_from_name("legacy"), PROTO_MAKCU_V2);
+    ASSERT_EQ_INT(proto_type_from_name("nope"), PROTO_COUNT);
+    ASSERT_EQ_INT(proto_type_from_name(NULL), PROTO_COUNT);
+    ASSERT_STR_EQ(proto_type_name(PROTO_MAKCU_V4), "mak-api");
+}
+
+// ============================================================================
+// MAK_API reply parser tests
+// ============================================================================
+
+TEST(parse_makapi_get_reply) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    parse_log_t log = {0};
+    const uint8_t in[] = { 0xDE,0xAD, 0x01,0x00, 0x11, 0x01 };   // GET LEFT -> 1
+    feed(&s, &log, in, sizeof(in));
+    ASSERT_EQ_INT(log.count, 2);
+    ASSERT_EQ_INT(log.kind[0], PROTO_EV_FRAME);
+    ASSERT_EQ_INT(log.cmd[0], 0x11);
+    ASSERT_EQ_INT(log.len[0], 2);
+    ASSERT_EQ_INT((uint8_t)log.data[0][1], 0x01);
+    ASSERT_EQ_INT(log.kind[1], PROTO_EV_REPLY);
+    ASSERT_EQ_INT(log.result[1], PROTO_OK);
+}
+
+TEST(parse_makapi_reject) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    parse_log_t log = {0};
+    const uint8_t in[] = { 0xDE,0xAD, 0x01,0x00, 0x18, 0xFF };   // MOVE rejected
+    feed(&s, &log, in, sizeof(in));
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_ERR_NACK), 1);
+    ASSERT_EQ_INT(log.cmd[1], 0x18);
+}
+
+TEST(parse_makapi_interpolate_auto_is_not_reject) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    parse_log_t log = {0};
+    const uint8_t in[] = { 0xDE,0xAD, 0x01,0x00, 0x1F, 0xFF };
+    feed(&s, &log, in, sizeof(in));
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 1);
+}
+
+TEST(parse_makapi_stream_event_is_callback) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    parse_log_t log = {0};
+    const uint8_t in[] = { 0xDE,0xAD, 0x03,0x00, 0x53, 0x01,0x02,0x03 };
+    feed(&s, &log, in, sizeof(in));
+    ASSERT_EQ_INT(log.count, 1);
+    ASSERT_EQ_INT(log.kind[0], PROTO_EV_CALLBACK);
+    ASSERT_EQ_INT(log.cmd[0], 0x53);
+}
+
+TEST(parse_makapi_mixed_with_text_bytewise) {
+    // Text reply, binary GET reply, text error, all in one stream
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    parse_log_t log = {0};
+    const char in[] = "km.MAKCU\r\n>>> \xDE\xAD\x02\x00\x19\x00\x00" "ERR\r\n>>> ";
+    feed_bytewise(&s, &log, in, sizeof(in) - 1);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 2);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_ERR_NACK), 1);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_FRAME, PROTO_OK), 1);
+}
+
+TEST(parse_makapi_zero_length_and_oversize) {
+    proto_state_t s; ASSERT(proto_init_mode(&s, DEV_MAKCU, PROTO_MAKCU_V4));
+    parse_log_t log = {0};
+    const uint8_t in[] = { 0xDE,0xAD, 0x00,0x00, 0x09,          // empty payload
+                           0xDE,0xAD, 0xFF,0xFF,                 // impossible length
+                           '1','\r','\n','>','>','>',' ' };
+    feed(&s, &log, in, sizeof(in));
+    ASSERT_EQ_INT(log.kind[0], PROTO_EV_FRAME);
+    ASSERT_EQ_INT(log.cmd[0], 0x09);
+    ASSERT_EQ_INT(log.len[0], 1);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 2);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_LINE, PROTO_OK), 1);
+}
+
+TEST(parse_text_mode_ignores_0x50) {
+    // 0x50 is 'P': only a frame start in legacy V2 mode
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "PONG\r\n>>> ");
+    ASSERT_STR_EQ(log.data[0], "PONG");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 1);
 }
 
 // ============================================================================
@@ -600,10 +717,10 @@ TEST(proto_init_ferrum_ascii) {
     ASSERT_STR_EQ(s.profile->short_name, "ferrum");
 }
 
-TEST(proto_init_makcu_binary) {
+TEST(proto_init_makcu_text) {
     proto_state_t s;
     proto_init(&s, DEV_MAKCU);
-    ASSERT_EQ_INT(s.type, PROTO_MAKCU_BIN);
+    ASSERT_EQ_INT(s.type, PROTO_ASCII);
     ASSERT_STR_EQ(s.profile->short_name, "makcu");
     ASSERT(s.ops.fmt_transform == NULL);  // MAKCU uses bypass, not transform
 }
@@ -691,19 +808,31 @@ int main(void) {
     run_test_parse_v2_frames_and_text();
     run_test_parse_v2_oversized_length_resyncs();
 
-    printf("\nMAKCU Binary Format:\n");
-    run_test_makcu_bin_fmt_move_falls_back_to_ascii();
-    run_test_makcu_bin_fmt_button_left();
-    run_test_makcu_bin_fmt_button_right();
-    run_test_makcu_bin_fmt_button_middle();
-    run_test_makcu_bin_fmt_button_side();
-    run_test_makcu_bin_fmt_button_unknown_falls_back_to_ascii();
-    run_test_makcu_bin_fmt_scroll_falls_back_to_ascii();
+    printf("\nMAKCU Format:\n");
+    run_test_makcu_default_is_v4_text();
+    run_test_makapi_fmt_move();
+    run_test_makapi_fmt_buttons();
+    run_test_makapi_fmt_wheel();
+    run_test_makcu_v2_fmt_move();
+    run_test_makcu_v2_fmt_buttons();
+    run_test_makcu_v2_fmt_wheel();
+    run_test_makcu_set_baud_frame();
+    run_test_makcu_modes_rejected_on_other_devices();
+    run_test_proto_type_names();
+
+    printf("\nMAK_API Parse:\n");
+    run_test_parse_makapi_get_reply();
+    run_test_parse_makapi_reject();
+    run_test_parse_makapi_interpolate_auto_is_not_reject();
+    run_test_parse_makapi_stream_event_is_callback();
+    run_test_parse_makapi_mixed_with_text_bytewise();
+    run_test_parse_makapi_zero_length_and_oversize();
+    run_test_parse_text_mode_ignores_0x50();
 
     printf("\nProto Init:\n");
     run_test_proto_init_kmbox_ascii();
     run_test_proto_init_ferrum_ascii();
-    run_test_proto_init_makcu_binary();
+    run_test_proto_init_makcu_text();
     run_test_proto_init_invalid_defaults_to_kmbox();
     run_test_proto_init_zeroes_state();
 

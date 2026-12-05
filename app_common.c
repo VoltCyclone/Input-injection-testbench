@@ -795,6 +795,23 @@ void cli_print_results(const char* test_name) {
            (long long)g_stat_sent, (long long)g_stat_ok, (long long)g_stat_err);
 }
 
+bool cli_init_proto(device_type_t device, const char* wire) {
+    proto_type_t type = PROTO_ASCII;
+    if (wire) {
+        type = proto_type_from_name(wire);
+        if (type == PROTO_COUNT) {
+            fprintf(stderr, "Unknown wire format: %s (use text, mak-api or v2)\n", wire);
+            return false;
+        }
+    }
+    if (!proto_init_mode(&g_proto, device, type)) {
+        fprintf(stderr, "%s does not support the %s wire format\n",
+                proto_get_profile(device)->name, proto_type_name(type));
+        return false;
+    }
+    return true;
+}
+
 void print_usage(const char* prog) {
     printf("KMBox Trace Analyzer\n\n");
     printf("Usage:\n");
@@ -805,6 +822,8 @@ void print_usage(const char* prog) {
     printf("  --proto NAME    Protocol: kmbox, ferrum, makcu (default: kmbox)\n");
     printf("  --test NAME     Test to run (see list below)\n");
     printf("  --baud RATE     Override baud rate\n");
+    printf("  --wire NAME     MAKCU wire format: text (default), mak-api (V4 binary),\n");
+    printf("                  v2 (legacy 0x50 binary, V3.x firmware)\n");
     printf("  --help          Show this help\n\n");
     printf("Tests: ");
     for (int i = 0; all_tests[i].name; i++)

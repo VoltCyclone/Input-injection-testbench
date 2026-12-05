@@ -1020,6 +1020,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdSh
     char cli_proto[64] = "kmbox";
     char cli_test[64] = {0};
     int cli_baud = 0;
+    char cli_wire[32] = {0};
 
     for (int i = 1; i < argc; i++) {
         char arg[256];
@@ -1036,6 +1037,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdSh
             WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, cli_proto, 64, NULL, NULL);
         } else if (!strcmp(arg, "--test") && i+1 < argc) {
             WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, cli_test, 64, NULL, NULL);
+        } else if (!strcmp(arg, "--wire") && i+1 < argc) {
+            WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, cli_wire, 32, NULL, NULL);
         } else if (!strcmp(arg, "--baud") && i+1 < argc) {
             char b[32];
             WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, b, 32, NULL, NULL);
@@ -1051,7 +1054,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdSh
         freopen("CONOUT$", "w", stdout);
         freopen("CONOUT$", "w", stderr);
 
-        proto_init(&g_proto, device_from_name(cli_proto));
+        if (!cli_init_proto(device_from_name(cli_proto), cli_wire[0] ? cli_wire : NULL)) {
+            trace_dealloc(); return 1;
+        }
         int baud = cli_baud > 0 ? cli_baud : g_proto.profile->default_baud;
 
         printf("Opening %s (%s @ %d)...\n", cli_port, g_proto.profile->name, baud);

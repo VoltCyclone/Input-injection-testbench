@@ -62,17 +62,18 @@ static const device_profile_t profiles[DEV_COUNT] = {
         .name           = "MAKCU",
         .short_name     = "makcu",
         .device         = DEV_MAKCU,
-        .default_baud   = 921600,    // CP2102 max
-        .max_delta      = 127,
-        .has_transform  = false,     // Uses km.bypass() instead
-        .has_bezier     = true,      // km.move(dx,dy,segs,cx1,cy1,cx2,cy2)
+        .default_baud   = 115200,    // power-up rate; 4000000 via km.baud / A5 frame
+        .max_delta      = 32767,     // V4 km.move / MOVE take i16
+        .has_transform  = false,     // no km.transform on MAKCU
+        .has_bezier     = true,      // legacy V3 only; V4 accepts and ignores path args
         .has_moveto     = true,      // km.moveto(x,y)
-        .has_binary_v2  = true,      // [0x50] framed binary protocol
-        .has_streaming  = true,      // km.mouse(mode,period), km.buttons()...
-        .has_lock       = true,      // km.lock_<target>(), km.catch_<target>()
-        .has_turbo      = true,      // km.turbo(btn,delay_ms)
-        .has_raw_frame  = true,      // km.mo(btns,x,y,whl,pan,tilt)
-        .min_interval_us = 200,      // ~5 kHz at 921600 baud
+        .has_mak_api    = true,      // V4 MAK_API, DE AD framing
+        .has_binary_v2  = true,      // legacy V3.x [0x50] framing
+        .has_streaming  = true,      // km.buttons(), km.stream(), ...
+        .has_lock       = true,      // km.lock_<target>()
+        .has_turbo      = true,      // km.turbo(btn,delay_ms), legacy firmware
+        .has_raw_frame  = true,      // km.mo(btns,x,y,whl,pan,tilt), legacy firmware
+        .min_interval_us = 1500,     // one ~17-byte text move at 115200 baud
     },
 };
 
@@ -112,7 +113,171 @@ static int ascii_fmt_transform(uint8_t* buf, size_t buflen,
                     sx, sy, enable ? 1 : 0);
 }
 
-// ── Reply Parser (shared by every protocol) ──
+// ============================================================================
+// MAKCU binary protocols
+// ============================================================================
+//
+// MAKCU accepts text and binary frames on the same CH343 serial port.
+//
+// ── V4 MAK_API (current firmware) ──
+//   Source: makcu.com/api/versions, "MAK_API binary reference (V4, DE AD framed)"
+//
+//   Frame:  DE AD | LEN:u16 LE | CMD:u8 | PAYLOAD[LEN]     (LEN excludes CMD)
+//   GET reply:      DE AD | LEN | CMD | RESULT[LEN]
+//   SET accepted:   no reply
+//   Rejected:       DE AD 01 00 CMD FF
+//
+//   0x11..0x15  LEFT, RIGHT, MIDDLE, SIDE1, SIDE2   state:u8 (0 or 1)
+//   0x18        MOVE                                x:i16 y:i16
+//   0x19        WHEEL                               delta:i16
+//   0x53, 0x75  input-change stream events (device -> host)
+//
+// ── Legacy set-baud frame (MAKCU V3 and V4.039+) ──
+//   DE AD 05 00 A5 <baud:u32 LE>, baud 115200 or 4000000, not persisted.
+//   LEN=5 follows the old convention that counts the command byte.
+//
+// ── V2 binary (legacy V3.x firmware) ──
+//   Source: makcu.com/en/api, "V2 API (Binary)"
+//
+//   Frame:  [0x50] [CMD] [LEN_LO] [LEN_HI] [PAYLOAD...]
+//   Setter reply: [0x50] [CMD] [01 00] [0x00 = OK | 0x01 = ERR]
+//
+//   0x08 left, 0x11 right, 0x0A middle, 0x12 side1, 0x13 side2   state:u8 (0/1/2)
+//   0x0D move   x:i16 y:i16 segments:u8 cx1:i8 cy1:i8
+//   0x18 wheel  delta:i8
+//
+// V4 firmware does not implement the V2 opcodes; the two opcode spaces
+// differ (0x18 is V4 MOVE but V2 wheel).
+
+#define MAKAPI_SYNC0         0xDE
+#define MAKAPI_SYNC1         0xAD
+#define MAKAPI_LEFT          0x11
+#define MAKAPI_RIGHT         0x12
+#define MAKAPI_MIDDLE        0x13
+#define MAKAPI_SIDE1         0x14
+#define MAKAPI_SIDE2         0x15
+#define MAKAPI_MOVE          0x18
+#define MAKAPI_WHEEL         0x19
+#define MAKAPI_INTERPOLATE   0x1F
+#define MAKAPI_STREAM_EVENT  0x53
+#define MAKAPI_CTRL_EVENT    0x75
+#define MAKAPI_REJECT        0xFF
+#define MAKCU_LEGACY_SETBAUD 0xA5
+
+#define MAKCU_FRAME_START_V2 0x50
+#define MAKCU_V2_LEFT        0x08
+#define MAKCU_V2_MIDDLE      0x0A
+#define MAKCU_V2_RIGHT       0x11
+#define MAKCU_V2_SIDE1       0x12
+#define MAKCU_V2_SIDE2       0x13
+#define MAKCU_V2_MOVE        0x0D
+#define MAKCU_V2_WHEEL       0x18
+
+static void put_le16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_le32(uint8_t* p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+// Button name -> index 0..4 (left, right, middle, side1, side2), or -1.
+static int button_index(const char* button) {
+    static const char* const names[5] = { "left", "right", "middle", "side1", "side2" };
+    if (!button) return -1;
+    for (int i = 0; i < 5; i++)
+        if (strcasecmp(button, names[i]) == 0) return i;
+    return -1;
+}
+
+// ── V4 MAK_API ──
+
+static int makapi_frame(uint8_t* buf, size_t buflen,
+                        uint8_t cmd, const uint8_t* payload, uint16_t plen) {
+    size_t total = 5 + (size_t)plen;  // DE AD LEN(2) CMD payload
+    if (total > buflen) return -1;
+    buf[0] = MAKAPI_SYNC0;
+    buf[1] = MAKAPI_SYNC1;
+    put_le16(&buf[2], plen);
+    buf[4] = cmd;
+    if (plen > 0 && payload) memcpy(&buf[5], payload, plen);
+    return (int)total;
+}
+
+static int makapi_fmt_move(uint8_t* buf, size_t buflen, int16_t dx, int16_t dy) {
+    uint8_t p[4];
+    put_le16(&p[0], (uint16_t)dx);
+    put_le16(&p[2], (uint16_t)dy);
+    return makapi_frame(buf, buflen, MAKAPI_MOVE, p, 4);
+}
+
+static int makapi_fmt_button(uint8_t* buf, size_t buflen,
+                             const char* button, uint8_t state) {
+    int idx = button_index(button);
+    if (idx < 0 || state > 1) return -1;   // binary states are 0 or 1 only
+    return makapi_frame(buf, buflen, (uint8_t)(MAKAPI_LEFT + idx), &state, 1);
+}
+
+static int makapi_fmt_scroll(uint8_t* buf, size_t buflen, int8_t delta) {
+    uint8_t p[2];
+    put_le16(p, (uint16_t)(int16_t)delta);
+    return makapi_frame(buf, buflen, MAKAPI_WHEEL, p, 2);
+}
+
+// ── V2 binary (legacy) ──
+
+static int makcu_v2_frame(uint8_t* buf, size_t buflen,
+                          uint8_t cmd, const uint8_t* payload, uint16_t plen) {
+    size_t total = 4 + (size_t)plen;  // 0x50 CMD LEN(2) payload
+    if (total > buflen) return -1;
+    buf[0] = MAKCU_FRAME_START_V2;
+    buf[1] = cmd;
+    put_le16(&buf[2], plen);
+    if (plen > 0 && payload) memcpy(&buf[4], payload, plen);
+    return (int)total;
+}
+
+static int makcu_v2_fmt_move(uint8_t* buf, size_t buflen, int16_t dx, int16_t dy) {
+    // segments = 1 (the documented default), no control points
+    uint8_t p[7];
+    put_le16(&p[0], (uint16_t)dx);
+    put_le16(&p[2], (uint16_t)dy);
+    p[4] = 1;
+    p[5] = 0;
+    p[6] = 0;
+    return makcu_v2_frame(buf, buflen, MAKCU_V2_MOVE, p, 7);
+}
+
+static int makcu_v2_fmt_button(uint8_t* buf, size_t buflen,
+                               const char* button, uint8_t state) {
+    static const uint8_t cmds[5] = { MAKCU_V2_LEFT, MAKCU_V2_RIGHT, MAKCU_V2_MIDDLE,
+                                     MAKCU_V2_SIDE1, MAKCU_V2_SIDE2 };
+    int idx = button_index(button);
+    if (idx < 0 || state > 2) return -1;
+    return makcu_v2_frame(buf, buflen, cmds[idx], &state, 1);
+}
+
+static int makcu_v2_fmt_scroll(uint8_t* buf, size_t buflen, int8_t delta) {
+    uint8_t d = (uint8_t)delta;
+    return makcu_v2_frame(buf, buflen, MAKCU_V2_WHEEL, &d, 1);
+}
+
+int proto_fmt_makcu_set_baud(uint8_t* buf, size_t buflen, uint32_t baud) {
+    if (baud != 115200 && baud != 4000000) return -1;
+    if (buflen < 9) return -1;
+    buf[0] = MAKAPI_SYNC0;
+    buf[1] = MAKAPI_SYNC1;
+    buf[2] = 0x05;               // legacy LEN: command byte + u32
+    buf[3] = 0x00;
+    buf[4] = MAKCU_LEGACY_SETBAUD;
+    put_le32(&buf[5], baud);
+    return 9;
+}
+
+// ============================================================================
+// Reply parser
+// ============================================================================
 //
 // Text replies follow one pattern on KMBox, MAKCU and Ferrum:
 //
@@ -134,8 +299,9 @@ static int ascii_fmt_transform(uint8_t* buf, size_t buflen,
 //   - In unprompted mode (Ferrum Legacy API, echo off) every non-callback
 //     line is a whole reply.
 //   - Empty lines are skipped. '\r' and '\n' both end a line.
-
-#define MAKCU_FRAME_START_V2 0x50
+//   - Binary frames are recognised at the start of a line: MAK_API frames
+//     (DE AD) always, V2 frames (0x50) only in PROTO_MAKCU_V2 mode, because
+//     0x50 is 'P' in text.
 
 enum {
     PS_TEXT = 0,      // accumulating a text line
@@ -144,6 +310,11 @@ enum {
     PS_V2_LEN_LO,
     PS_V2_LEN_HI,
     PS_V2_PAYLOAD,
+    PS_DA_SYNC1,      // DE seen, expecting AD
+    PS_DA_LEN_LO,
+    PS_DA_LEN_HI,
+    PS_DA_CMD,
+    PS_DA_PAYLOAD,
 };
 
 static void emit(proto_event_cb_t cb, void* ctx, proto_event_kind_t kind,
@@ -264,17 +435,82 @@ static void finish_v2_frame(proto_state_t* s, proto_event_cb_t cb, void* ctx) {
     s->last_was_cb = false;
 }
 
+// ── MAK_API frames (DE AD) ──
+//
+// 0x53 / 0x75 are input-change stream events. A 1-byte payload of FF is a
+// rejection, except for INTERPOLATE (0x1F), where FF means AUTO.
+// Event data is [CMD][payload...].
+
+static void finish_dead_frame(proto_state_t* s, proto_event_cb_t cb, void* ctx) {
+    uint16_t n = s->rx_pos;          // CMD + payload
+    uint8_t cmd = s->rx_buf[0];
+    s->rx_pos = 0;
+    if (cmd == MAKAPI_STREAM_EVENT || cmd == MAKAPI_CTRL_EVENT) {
+        emit(cb, ctx, PROTO_EV_CALLBACK, PROTO_OK, s->rx_buf, n, cmd);
+        return;
+    }
+    bool err = (s->parse_expect == 1 && s->rx_buf[1] == MAKAPI_REJECT &&
+                cmd != MAKAPI_INTERPOLATE);
+    proto_result_t r = err ? PROTO_ERR_NACK : PROTO_OK;
+    emit(cb, ctx, PROTO_EV_FRAME, r, s->rx_buf, n, cmd);
+    end_reply(s, cb, ctx, err, s->rx_buf, n, cmd);
+    s->last_was_cb = false;
+}
+
 static int parse_stream(proto_state_t* s, const uint8_t* data, size_t len,
                         proto_event_cb_t cb, void* ctx) {
     for (size_t i = 0; i < len; i++) {
         uint8_t c = data[i];
         switch (s->parse_state) {
         case PS_TEXT:
-            if (s->rx_pos == 0 && s->type == PROTO_MAKCU_BIN && c == MAKCU_FRAME_START_V2) {
+            if (s->rx_pos == 0 && c == MAKAPI_SYNC0) {
+                s->parse_state = PS_DA_SYNC1;
+                break;
+            }
+            if (s->rx_pos == 0 && s->type == PROTO_MAKCU_V2 && c == MAKCU_FRAME_START_V2) {
                 s->parse_state = PS_V2_CMD;
                 break;
             }
             text_byte(s, c, cb, ctx);
+            break;
+
+        case PS_DA_SYNC1:
+            s->parse_state = PS_TEXT;
+            if (c == MAKAPI_SYNC1) {
+                s->parse_state = PS_DA_LEN_LO;
+            } else {
+                text_byte(s, c, cb, ctx);   // stray 0xDE: drop it
+            }
+            break;
+        case PS_DA_LEN_LO:
+            s->parse_expect = c;
+            s->parse_state = PS_DA_LEN_HI;
+            break;
+        case PS_DA_LEN_HI:
+            s->parse_expect |= (uint16_t)c << 8;
+            if (s->parse_expect > sizeof(s->rx_buf) - 2) {
+                s->parse_state = PS_TEXT;   // impossible length: resync on text
+                s->rx_pos = 0;
+            } else {
+                s->parse_state = PS_DA_CMD;
+            }
+            break;
+        case PS_DA_CMD:
+            s->rx_buf[0] = c;
+            s->rx_pos = 1;
+            if (s->parse_expect == 0) {
+                s->parse_state = PS_TEXT;
+                finish_dead_frame(s, cb, ctx);
+            } else {
+                s->parse_state = PS_DA_PAYLOAD;
+            }
+            break;
+        case PS_DA_PAYLOAD:
+            s->rx_buf[s->rx_pos++] = c;
+            if (s->rx_pos - 1 >= s->parse_expect) {
+                s->parse_state = PS_TEXT;
+                finish_dead_frame(s, cb, ctx);
+            }
             break;
 
         case PS_CB_EOL:
@@ -327,114 +563,95 @@ static void parser_reset(proto_state_t* s) {
 }
 
 // ============================================================================
-// MAKCU V2 Binary Protocol
-// ============================================================================
-//
-// Frame format (from MAKCU API v3.9 docs):
-//   TX: [0x50] [CMD] [LEN_LO] [LEN_HI] [PAYLOAD...]
-//   RX setter: [0x50] [CMD] [LEN_LO] [LEN_HI] [0x00=OK | 0x01=ERR]
-//   RX getter: [0x50] [CMD] [LEN_LO] [LEN_HI] [data...]
-//
-// All multi-byte values are little-endian.
-//
-// Also supports legacy baud rate frame:
-//   [0xDE] [0xAD] [LEN_LO] [LEN_HI] [0xA5] [baud_LE32]
-//
-// Known command bytes (documented in MAKCU API):
-//   0x08 = left(state)
-//   0x0A = middle(state)
-//   0x11 = right(state)
-//   0x12 = side1(state)
-//   0x13 = side2(state)
-//   0xB1 = baud(rate)
-//
-// Note: Binary mouse move command byte is not documented in the public
-// MAKCU API as of v3.9. For mouse movement, the ASCII km.move() command
-// works on MAKCU and is what this protocol falls back to. The binary
-// framing is used here for button commands and future expansion as
-// more command bytes are documented.
-
-#define MAKCU_FRAME_START    0x50
-#define MAKCU_CMD_LEFT       0x08
-#define MAKCU_CMD_MIDDLE     0x0A
-#define MAKCU_CMD_RIGHT      0x11
-#define MAKCU_CMD_SIDE1      0x12
-#define MAKCU_CMD_SIDE2      0x13
-#define MAKCU_CMD_BAUD       0xB1
-
-// Build a V2 binary frame: [0x50] [cmd] [len_lo] [len_hi] [payload...]
-static int makcu_bin_frame(uint8_t* buf, size_t buflen,
-                           uint8_t cmd, const uint8_t* payload, uint16_t plen) {
-    size_t total = 4 + plen;  // start + cmd + len(2) + payload
-    if (total > buflen) return -1;
-
-    buf[0] = MAKCU_FRAME_START;
-    buf[1] = cmd;
-    buf[2] = (uint8_t)(plen & 0xFF);         // LEN_LO
-    buf[3] = (uint8_t)((plen >> 8) & 0xFF);  // LEN_HI
-    if (plen > 0 && payload)
-        memcpy(&buf[4], payload, plen);
-    return (int)total;
-}
-
-// Binary move: not yet documented, use short ASCII (MAKCU accepts without km prefix)
-static int makcu_bin_fmt_move(uint8_t* buf, size_t buflen,
-                              int16_t dx, int16_t dy) {
-    return snprintf((char*)buf, buflen, ".move(%d,%d)\r\n", dx, dy);
-}
-
-// Binary button: uses documented command bytes
-static int makcu_bin_fmt_button(uint8_t* buf, size_t buflen,
-                                const char* button, uint8_t state) {
-    uint8_t cmd;
-    if      (strcasecmp(button, "left")   == 0) cmd = MAKCU_CMD_LEFT;
-    else if (strcasecmp(button, "right")  == 0) cmd = MAKCU_CMD_RIGHT;
-    else if (strcasecmp(button, "middle") == 0) cmd = MAKCU_CMD_MIDDLE;
-    else if (strcasecmp(button, "side1")  == 0) cmd = MAKCU_CMD_SIDE1;
-    else if (strcasecmp(button, "side2")  == 0) cmd = MAKCU_CMD_SIDE2;
-    else return ascii_fmt_button(buf, buflen, button, state); // Unknown, use ASCII
-
-    return makcu_bin_frame(buf, buflen, cmd, &state, 1);
-}
-
-// Binary scroll: not yet documented, fall back to ASCII
-static int makcu_bin_fmt_scroll(uint8_t* buf, size_t buflen, int8_t delta) {
-    return ascii_fmt_scroll(buf, buflen, delta);
-}
-
-// ============================================================================
 // Protocol API
 // ============================================================================
 
+static const proto_ops_t ops_ascii = {
+    .fmt_move       = ascii_fmt_move,
+    .fmt_button     = ascii_fmt_button,
+    .fmt_scroll     = ascii_fmt_scroll,
+    .fmt_transform  = ascii_fmt_transform,
+    .parse_response = parse_stream,
+    .reset_parser   = parser_reset,
+};
+
+// MAKCU text: same commands, no km.transform (MAKCU has no such command).
+static const proto_ops_t ops_makcu_text = {
+    .fmt_move       = ascii_fmt_move,
+    .fmt_button     = ascii_fmt_button,
+    .fmt_scroll     = ascii_fmt_scroll,
+    .fmt_transform  = NULL,
+    .parse_response = parse_stream,
+    .reset_parser   = parser_reset,
+};
+
+static const proto_ops_t ops_makcu_v4 = {
+    .fmt_move       = makapi_fmt_move,
+    .fmt_button     = makapi_fmt_button,
+    .fmt_scroll     = makapi_fmt_scroll,
+    .fmt_transform  = NULL,
+    .parse_response = parse_stream,
+    .reset_parser   = parser_reset,
+};
+
+static const proto_ops_t ops_makcu_v2 = {
+    .fmt_move       = makcu_v2_fmt_move,
+    .fmt_button     = makcu_v2_fmt_button,
+    .fmt_scroll     = makcu_v2_fmt_scroll,
+    .fmt_transform  = NULL,
+    .parse_response = parse_stream,
+    .reset_parser   = parser_reset,
+};
+
+// Every device defaults to text. For MAKCU that is the V4 text API
+// ("km.move(x,y)\r\n"), which every MAKCU firmware accepts and which answers
+// queries with "<result>\r\n>>> ". MAK_API binary and legacy V2 are opt-in.
 void proto_init(proto_state_t* state, device_type_t device) {
     memset(state, 0, sizeof(*state));
 
     if (device >= DEV_COUNT) device = DEV_KMBOX;
     state->profile = &profiles[device];
     state->prompted = true;
+    state->type = PROTO_ASCII;
+    state->ops = (device == DEV_MAKCU) ? ops_makcu_text : ops_ascii;
+}
 
-    // All three devices support ASCII. MAKCU can also use binary V2.
-    // Default to ASCII for KMBox and Ferrum, binary V2 for MAKCU.
-    if (device == DEV_MAKCU) {
-        state->type = PROTO_MAKCU_BIN;
-        state->ops = (proto_ops_t){
-            .fmt_move       = makcu_bin_fmt_move,
-            .fmt_button     = makcu_bin_fmt_button,
-            .fmt_scroll     = makcu_bin_fmt_scroll,
-            .fmt_transform  = NULL,  // MAKCU uses km.bypass() instead
-            .parse_response = parse_stream,
-            .reset_parser   = parser_reset,
-        };
-    } else {
-        state->type = PROTO_ASCII;
-        state->ops = (proto_ops_t){
-            .fmt_move       = ascii_fmt_move,
-            .fmt_button     = ascii_fmt_button,
-            .fmt_scroll     = ascii_fmt_scroll,
-            .fmt_transform  = ascii_fmt_transform,
-            .parse_response = parse_stream,
-            .reset_parser   = parser_reset,
-        };
+bool proto_init_mode(proto_state_t* state, device_type_t device, proto_type_t type) {
+    proto_init(state, device);
+    if (type == PROTO_ASCII) return true;
+    if (state->profile->device != DEV_MAKCU) return false;
+    if (type == PROTO_MAKCU_V4) {
+        state->type = PROTO_MAKCU_V4;
+        state->ops = ops_makcu_v4;
+        return true;
+    }
+    if (type == PROTO_MAKCU_V2) {
+        state->type = PROTO_MAKCU_V2;
+        state->ops = ops_makcu_v2;
+        return true;
+    }
+    return false;
+}
+
+proto_type_t proto_type_from_name(const char* name) {
+    if (!name) return PROTO_COUNT;
+    if (!strcasecmp(name, "text") || !strcasecmp(name, "ascii"))
+        return PROTO_ASCII;
+    if (!strcasecmp(name, "mak-api") || !strcasecmp(name, "makapi") ||
+        !strcasecmp(name, "v4") || !strcasecmp(name, "binary"))
+        return PROTO_MAKCU_V4;
+    if (!strcasecmp(name, "v2") || !strcasecmp(name, "legacy") ||
+        !strcasecmp(name, "legacy-v2"))
+        return PROTO_MAKCU_V2;
+    return PROTO_COUNT;
+}
+
+const char* proto_type_name(proto_type_t type) {
+    switch (type) {
+    case PROTO_ASCII:    return "text";
+    case PROTO_MAKCU_V4: return "mak-api";
+    case PROTO_MAKCU_V2: return "v2";
+    default:             return "?";
     }
 }
 
