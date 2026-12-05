@@ -24,24 +24,26 @@ static int g_tests_passed = 0;
 static int g_tests_failed = 0;
 static const char* g_current_test = NULL;
 
+static int g_current_failed = 0;
+
 #define TEST(name) \
     static void test_##name(void); \
     static void run_test_##name(void) { \
         g_current_test = #name; \
+        g_current_failed = 0; \
         g_tests_run++; \
         test_##name(); \
-        g_tests_passed++; \
-        printf("  ✓ %s\n", #name); \
+        if (!g_current_failed) { g_tests_passed++; printf("  ✓ %s\n", #name); } \
     } \
     static void test_##name(void)
+
+#define FAIL_HERE() do { g_current_failed = 1; g_tests_failed++; } while (0)
 
 #define ASSERT(cond) do { \
     if (!(cond)) { \
         fprintf(stderr, "  ✗ %s — ASSERT FAILED: %s (line %d)\n", \
                 g_current_test, #cond, __LINE__); \
-        g_tests_failed++; \
-        g_tests_passed--;  /* undo the pre-increment in run_ wrapper */ \
-        return; \
+        FAIL_HERE(); return; \
     } \
 } while(0)
 
@@ -50,9 +52,7 @@ static const char* g_current_test = NULL;
     if (_a != _b) { \
         fprintf(stderr, "  ✗ %s — ASSERT_EQ_INT: %ld != %ld (line %d)\n", \
                 g_current_test, _a, _b, __LINE__); \
-        g_tests_failed++; \
-        g_tests_passed--; \
-        return; \
+        FAIL_HERE(); return; \
     } \
 } while(0)
 
@@ -60,34 +60,67 @@ static const char* g_current_test = NULL;
     if (strcmp((a), (b)) != 0) { \
         fprintf(stderr, "  ✗ %s — ASSERT_STR_EQ: \"%s\" != \"%s\" (line %d)\n", \
                 g_current_test, (a), (b), __LINE__); \
-        g_tests_failed++; \
-        g_tests_passed--; \
-        return; \
+        FAIL_HERE(); return; \
+    } \
+} while(0)
+
+// Compare a formatted buffer with an exact byte sequence.
+#define ASSERT_BYTES(buf, n, ...) do { \
+    static const uint8_t _exp[] = { __VA_ARGS__ }; \
+    if ((n) != (int)sizeof(_exp) || memcmp((buf), _exp, sizeof(_exp)) != 0) { \
+        fprintf(stderr, "  ✗ %s — ASSERT_BYTES: got %d bytes:", g_current_test, (int)(n)); \
+        for (int _i = 0; _i < (int)(n) && _i < 64; _i++) \
+            fprintf(stderr, " %02X", (buf)[_i]); \
+        fprintf(stderr, " (line %d)\n", __LINE__); \
+        FAIL_HERE(); return; \
     } \
 } while(0)
 
 // ============================================================================
-// Callback helpers for parse tests
+// Event log for parse tests
 // ============================================================================
 
+#define LOG_MAX 64
+
 typedef struct {
-    proto_result_t results[32];
-    uint16_t       lengths[32];
-    char           lines[32][256];
-    int            count;
+    proto_event_kind_t kind[LOG_MAX];
+    proto_result_t     result[LOG_MAX];
+    uint16_t           len[LOG_MAX];
+    uint8_t            cmd[LOG_MAX];
+    char               data[LOG_MAX][256];
+    int                count;
 } parse_log_t;
 
-static void log_cb(proto_result_t result, const uint8_t* data,
-                   uint16_t len, void* ctx) {
+static void log_cb(const proto_event_t* ev, void* ctx) {
     parse_log_t* log = (parse_log_t*)ctx;
-    if (log->count >= 32) return;
+    if (log->count >= LOG_MAX) return;
     int i = log->count++;
-    log->results[i] = result;
-    log->lengths[i] = len;
-    size_t copy = (len < 255) ? len : 255;
-    memcpy(log->lines[i], data, copy);
-    log->lines[i][copy] = '\0';
+    log->kind[i]   = ev->kind;
+    log->result[i] = ev->result;
+    log->len[i]    = ev->len;
+    log->cmd[i]    = ev->cmd;
+    size_t copy = (ev->len < 255) ? ev->len : 255;
+    memcpy(log->data[i], ev->data, copy);
+    log->data[i][copy] = '\0';
 }
+
+static void feed(proto_state_t* s, parse_log_t* log, const void* bytes, size_t n) {
+    proto_parse(s, (const uint8_t*)bytes, n, log_cb, log);
+}
+
+// Feed a string one byte at a time.
+static void feed_bytewise(proto_state_t* s, parse_log_t* log, const char* str, size_t n) {
+    for (size_t i = 0; i < n; i++) proto_parse(s, (const uint8_t*)str + i, 1, log_cb, log);
+}
+
+static int count_kind(const parse_log_t* log, proto_event_kind_t k, proto_result_t r) {
+    int n = 0;
+    for (int i = 0; i < log->count; i++)
+        if (log->kind[i] == k && log->result[i] == r) n++;
+    return n;
+}
+
+#define FEED_STR(s, log, str) feed((s), (log), (str), sizeof(str) - 1)
 
 // ============================================================================
 // Device profile tests
@@ -168,7 +201,7 @@ TEST(ascii_fmt_move_basic) {
     uint8_t buf[64];
     int len = proto_fmt_move(&s, buf, sizeof(buf), 10, -5);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.move(10,-5)\n");
+    ASSERT_STR_EQ((char*)buf, "km.move(10,-5)\r\n");
 }
 
 TEST(ascii_fmt_move_zero) {
@@ -177,7 +210,7 @@ TEST(ascii_fmt_move_zero) {
     uint8_t buf[64];
     int len = proto_fmt_move(&s, buf, sizeof(buf), 0, 0);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.move(0,0)\n");
+    ASSERT_STR_EQ((char*)buf, "km.move(0,0)\r\n");
 }
 
 TEST(ascii_fmt_move_extremes) {
@@ -187,11 +220,11 @@ TEST(ascii_fmt_move_extremes) {
 
     int len = proto_fmt_move(&s, buf, sizeof(buf), 127, 127);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.move(127,127)\n");
+    ASSERT_STR_EQ((char*)buf, "km.move(127,127)\r\n");
 
     len = proto_fmt_move(&s, buf, sizeof(buf), -127, -127);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.move(-127,-127)\n");
+    ASSERT_STR_EQ((char*)buf, "km.move(-127,-127)\r\n");
 }
 
 TEST(ascii_fmt_move_buffer_too_small) {
@@ -210,15 +243,15 @@ TEST(ascii_fmt_button) {
 
     int len = proto_fmt_button(&s, buf, sizeof(buf), "left", 1);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.left(1)\n");
+    ASSERT_STR_EQ((char*)buf, "km.left(1)\r\n");
 
     len = proto_fmt_button(&s, buf, sizeof(buf), "right", 0);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.right(0)\n");
+    ASSERT_STR_EQ((char*)buf, "km.right(0)\r\n");
 
     len = proto_fmt_button(&s, buf, sizeof(buf), "middle", 2);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.middle(2)\n");
+    ASSERT_STR_EQ((char*)buf, "km.middle(2)\r\n");
 }
 
 TEST(ascii_fmt_scroll) {
@@ -228,11 +261,11 @@ TEST(ascii_fmt_scroll) {
 
     int len = proto_fmt_scroll(&s, buf, sizeof(buf), 1);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.wheel(1)\n");
+    ASSERT_STR_EQ((char*)buf, "km.wheel(1)\r\n");
 
     len = proto_fmt_scroll(&s, buf, sizeof(buf), -1);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.wheel(-1)\n");
+    ASSERT_STR_EQ((char*)buf, "km.wheel(-1)\r\n");
 }
 
 TEST(ascii_fmt_transform) {
@@ -243,12 +276,12 @@ TEST(ascii_fmt_transform) {
     // Block physical mouse
     int len = proto_fmt_transform(&s, buf, sizeof(buf), 0, 0, true);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.transform(0,0,1)\n");
+    ASSERT_STR_EQ((char*)buf, "km.transform(0,0,1)\r\n");
 
     // Restore passthrough
     len = proto_fmt_transform(&s, buf, sizeof(buf), 256, 256, false);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.transform(256,256,0)\n");
+    ASSERT_STR_EQ((char*)buf, "km.transform(256,256,0)\r\n");
 }
 
 TEST(makcu_no_transform) {
@@ -261,134 +294,205 @@ TEST(makcu_no_transform) {
 }
 
 // ============================================================================
-// ASCII parse tests
+// Reply parser tests (text)
 // ============================================================================
 
-TEST(ascii_parse_ok_prompt) {
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
+TEST(parse_query_reply_prompt_without_newline) {
+    // MAKCU V4 query reply with echo off: "<result>\r\n>>> " (no newline after the prompt)
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
     parse_log_t log = {0};
-
-    const char* data = ">>>\r\n";
-    proto_parse(&s, (const uint8_t*)data, strlen(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-    ASSERT_STR_EQ(log.lines[0], ">>>");
-}
-
-TEST(ascii_parse_echo_response) {
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
-    parse_log_t log = {0};
-
-    const char* data = "km.move(10,-5)\r\n>>>\r\n";
-    proto_parse(&s, (const uint8_t*)data, strlen(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 2);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);  // echo
-    ASSERT_STR_EQ(log.lines[0], "km.move(10,-5)");
-    ASSERT_EQ_INT(log.results[1], PROTO_OK);  // prompt
-}
-
-TEST(ascii_parse_error) {
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
-    parse_log_t log = {0};
-
-    const char* data = "ERR: invalid command\r\n";
-    proto_parse(&s, (const uint8_t*)data, strlen(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_ERR_NACK);
-}
-
-TEST(ascii_parse_ok_text) {
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
-    parse_log_t log = {0};
-
-    const char* data = "ok\r\n";
-    proto_parse(&s, (const uint8_t*)data, strlen(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-}
-
-TEST(ascii_parse_incremental) {
-    // Feed data byte-by-byte — parser should accumulate correctly
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
-    parse_log_t log = {0};
-
-    const char* data = ">>>\r\n";
-    for (size_t i = 0; i < strlen(data); i++) {
-        proto_parse(&s, (const uint8_t*)&data[i], 1, log_cb, &log);
-    }
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-}
-
-TEST(ascii_parse_multiple_lines) {
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
-    parse_log_t log = {0};
-
-    const char* data = "km.left(1)\r\nok\r\n>>>\r\n";
-    proto_parse(&s, (const uint8_t*)data, strlen(data), log_cb, &log);
-
+    FEED_STR(&s, &log, "km.MAKCU\r\n>>> ");
     ASSERT_EQ_INT(log.count, 3);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-    ASSERT_EQ_INT(log.results[1], PROTO_OK);
-    ASSERT_EQ_INT(log.results[2], PROTO_OK);
+    ASSERT_EQ_INT(log.kind[0], PROTO_EV_LINE);
+    ASSERT_STR_EQ(log.data[0], "km.MAKCU");
+    ASSERT_EQ_INT(log.len[0], 8);
+    ASSERT_EQ_INT(log.kind[1], PROTO_EV_PROMPT);
+    ASSERT_STR_EQ(log.data[1], ">>> ");
+    ASSERT_EQ_INT(log.kind[2], PROTO_EV_REPLY);
+    ASSERT_EQ_INT(log.result[2], PROTO_OK);
 }
 
-TEST(ascii_parse_null_callback) {
-    // Should not crash with NULL callback
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
-
-    const char* data = ">>>\r\n";
-    int consumed = proto_parse(&s, (const uint8_t*)data, strlen(data), NULL, NULL);
-    ASSERT_EQ_INT(consumed, (int)strlen(data));
-}
-
-TEST(ascii_parse_empty_lines) {
-    // Bare \r\n lines: the parser buffers \r, then strips it on \n,
-    // resulting in a zero-length line which does NOT fire the callback
-    // (rx_pos check). However, \r alone is buffered, so the parser
-    // treats each \r\n as a line with just \r that gets stripped.
-    // In practice, the parser fires callbacks for any line where
-    // rx_pos > 0 before the strip — \r counts.
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
+TEST(parse_err_after_prompt_is_error) {
+    // Two errors in a row: the second "ERR" arrives right after "> " and
+    // used to be read as the line ">>> ERR" and counted as OK.
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
     parse_log_t log = {0};
-
-    // Three lines: \r\n, \r\n, >>>\r\n
-    // Each \r\n has rx_pos=1 (\r buffered), then \r stripped -> empty string
-    // but rx_pos was > 0 so callback fires with empty string
-    const char* data = "\r\n\r\n>>>\r\n";
-    proto_parse(&s, (const uint8_t*)data, strlen(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 3);  // Two empty-line callbacks + ">>>"
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-    ASSERT_EQ_INT(log.results[1], PROTO_OK);
-    ASSERT_EQ_INT(log.results[2], PROTO_OK);
+    FEED_STR(&s, &log, "ERR\r\n>>> ERR\r\n>>> ");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_ERR_NACK), 2);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 0);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_LINE, PROTO_ERR_NACK), 2);
+    for (int i = 0; i < log.count; i++)
+        if (log.kind[i] == PROTO_EV_LINE) ASSERT_STR_EQ(log.data[i], "ERR");
 }
 
-TEST(ascii_reset_clears_state) {
-    proto_state_t s;
-    proto_init(&s, DEV_KMBOX);
+TEST(parse_ok_then_err_then_ok) {
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "1\r\n>>> ERR\r\n>>> 0\r\n>>> ");
+    int replies = 0;
+    proto_result_t r[3] = {0};
+    for (int i = 0; i < log.count; i++)
+        if (log.kind[i] == PROTO_EV_REPLY && replies < 3) r[replies++] = log.result[i];
+    ASSERT_EQ_INT(replies, 3);
+    ASSERT_EQ_INT(r[0], PROTO_OK);
+    ASSERT_EQ_INT(r[1], PROTO_ERR_NACK);
+    ASSERT_EQ_INT(r[2], PROTO_OK);
+}
 
-    // Feed partial data
-    const char* partial = "km.mov";
-    proto_parse(&s, (const uint8_t*)partial, strlen(partial), NULL, NULL);
-    ASSERT(s.rx_pos > 0);
+TEST(parse_echo_on_reply_is_one_reply) {
+    // Echo on: "km.move(10,-5)\r\n>>> " is one reply, not two
+    proto_state_t s; proto_init(&s, DEV_KMBOX);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "km.move(10,-5)\r\n>>> km.left(1)\r\n>>> ");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 2);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_LINE, PROTO_OK), 2);
+    ASSERT_STR_EQ(log.data[0], "km.move(10,-5)");
+    ASSERT_STR_EQ(log.data[3], "km.left(1)");
+}
 
-    // Reset
+TEST(parse_echo_result_prompt) {
+    // Echo + result + prompt (Ferrum Software API / MAKCU echo on)
+    proto_state_t s; proto_init(&s, DEV_KMBOX);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "km.left()\r\n1\r\n>>> ");
+    ASSERT_EQ_INT(log.count, 4);
+    ASSERT_STR_EQ(log.data[0], "km.left()");
+    ASSERT_STR_EQ(log.data[1], "1");
+    ASSERT_EQ_INT(log.kind[2], PROTO_EV_PROMPT);
+    ASSERT_EQ_INT(log.kind[3], PROTO_EV_REPLY);
+}
+
+TEST(parse_echo_then_err_is_error_reply) {
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "km.foo()\r\nERR\r\n>>> ");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_ERR_NACK), 1);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 0);
+}
+
+TEST(parse_bytewise_same_as_bulk) {
+    const char in[] = "km.move(1,2)\r\n>>> ERR\r\n>>> 1\r\n>>> ";
+    proto_state_t a, b; proto_init(&a, DEV_MAKCU); proto_init(&b, DEV_MAKCU);
+    parse_log_t la = {0}, lb = {0};
+    feed(&a, &la, in, sizeof(in) - 1);
+    feed_bytewise(&b, &lb, in, sizeof(in) - 1);
+    ASSERT_EQ_INT(la.count, lb.count);
+    for (int i = 0; i < la.count; i++) {
+        ASSERT_EQ_INT(la.kind[i], lb.kind[i]);
+        ASSERT_EQ_INT(la.result[i], lb.result[i]);
+        ASSERT_STR_EQ(la.data[i], lb.data[i]);
+    }
+}
+
+TEST(parse_prompt_split_across_reads) {
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "1\r\n>>");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 0);
+    FEED_STR(&s, &log, "> ");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 1);
+}
+
+TEST(parse_legacy_prompt_with_crlf) {
+    // Older firmware that ends the prompt with a line terminator
+    proto_state_t s; proto_init(&s, DEV_KMBOX);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "km.move(1,1)\r\n>>>\r\n");
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 1);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_PROMPT, PROTO_OK), 1);
+    ASSERT_EQ_INT(log.count, 3);   // line, prompt, reply: no empty line events
+}
+
+TEST(parse_lf_only_and_cr_only) {
+    proto_state_t s; proto_init(&s, DEV_KMBOX);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "a\nb\rc\r\n\r\n");
+    ASSERT_EQ_INT(log.count, 3);
+    ASSERT_STR_EQ(log.data[0], "a");
+    ASSERT_STR_EQ(log.data[1], "b");
+    ASSERT_STR_EQ(log.data[2], "c");
+}
+
+TEST(parse_empty_lines_ignored) {
+    proto_state_t s; proto_init(&s, DEV_KMBOX);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "\r\n\n\r\r\n");
+    ASSERT_EQ_INT(log.count, 0);
+}
+
+TEST(parse_null_callback) {
+    proto_state_t s; proto_init(&s, DEV_KMBOX);
+    const char in[] = "km.move(1,1)\r\n>>> ";
+    int n = proto_parse(&s, (const uint8_t*)in, sizeof(in) - 1, NULL, NULL);
+    ASSERT_EQ_INT(n, (int)(sizeof(in) - 1));
+}
+
+TEST(parse_reset_drops_partial_line) {
+    proto_state_t s; proto_init(&s, DEV_KMBOX);
+    parse_log_t log = {0};
+    FEED_STR(&s, &log, "partial");
     proto_reset(&s);
-    ASSERT_EQ_INT(s.rx_pos, 0);
+    FEED_STR(&s, &log, "ok\r\n");
+    ASSERT_EQ_INT(log.count, 1);
+    ASSERT_STR_EQ(log.data[0], "ok");
+}
+
+TEST(parse_long_line_truncated) {
+    proto_state_t s; proto_init(&s, DEV_KMBOX);
+    parse_log_t log = {0};
+    char big[700]; memset(big, 'x', sizeof(big));
+    feed(&s, &log, big, sizeof(big));
+    FEED_STR(&s, &log, "\r\n>>> ");
+    ASSERT_EQ_INT(log.kind[0], PROTO_EV_LINE);
+    ASSERT_EQ_INT(log.len[0], (int)sizeof(s.rx_buf) - 1);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 1);
+}
+
+TEST(parse_button_callback_mask_bytes) {
+    // "km." + raw mask byte + "\r\n". Masks 0x0A and 0x0D look like line ends.
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    parse_log_t log = {0};
+    const uint8_t in[] = { 'k','m','.',0x0A,'\r','\n', 'k','m','.',0x0D,'\r','\n',
+                           'k','m','.',0x00,'\r','\n' };
+    feed(&s, &log, in, sizeof(in));
+    ASSERT_EQ_INT(log.count, 3);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ_INT(log.kind[i], PROTO_EV_CALLBACK);
+        ASSERT_EQ_INT(log.len[i], 4);
+    }
+    ASSERT_EQ_INT((uint8_t)log.data[0][3], 0x0A);
+    ASSERT_EQ_INT((uint8_t)log.data[1][3], 0x0D);
+    ASSERT_EQ_INT((uint8_t)log.data[2][3], 0x00);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 0);
+}
+
+TEST(parse_v2_frames_and_text) {
+    // Legacy V2: setter status frames [50 CMD 01 00 status], text in between
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    s.type = PROTO_MAKCU_BIN;
+    parse_log_t log = {0};
+    const uint8_t in[] = { 0x50,0x08,0x01,0x00,0x00,  'E','R','R','\r','\n','>','>','>',' ',
+                           0x50,0x11,0x01,0x00,0x01,  0x50,0xB1,0x04,0x00,0x00,0xC2,0x01,0x00 };
+    feed(&s, &log, in, sizeof(in));
+    ASSERT_EQ_INT(log.kind[0], PROTO_EV_FRAME);
+    ASSERT_EQ_INT(log.cmd[0], 0x08);
+    ASSERT_EQ_INT(log.len[0], 2);
+    ASSERT_EQ_INT(log.kind[1], PROTO_EV_REPLY);
+    ASSERT_EQ_INT(log.result[1], PROTO_OK);
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_ERR_NACK), 2);  // text ERR + 0x11 status 1
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 2);        // 0x08 ok + 0xB1 getter
+    ASSERT_EQ_INT(log.kind[log.count - 2], PROTO_EV_FRAME);
+    ASSERT_EQ_INT(log.len[log.count - 2], 5);
+}
+
+TEST(parse_v2_oversized_length_resyncs) {
+    proto_state_t s; proto_init(&s, DEV_MAKCU);
+    s.type = PROTO_MAKCU_BIN;
+    parse_log_t log = {0};
+    const uint8_t in[] = { 0x50,0x08,0xFF,0xFF, '1','\r','\n','>','>','>',' ' };
+    feed(&s, &log, in, sizeof(in));
+    ASSERT_EQ_INT(count_kind(&log, PROTO_EV_REPLY, PROTO_OK), 1);
+    ASSERT_STR_EQ(log.data[0], "1");
 }
 
 // ============================================================================
@@ -402,7 +506,7 @@ TEST(makcu_bin_fmt_move_falls_back_to_ascii) {
     uint8_t buf[64];
     int len = proto_fmt_move(&s, buf, sizeof(buf), 10, -5);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, ".move(10,-5)\n");
+    ASSERT_STR_EQ((char*)buf, ".move(10,-5)\r\n");
 }
 
 TEST(makcu_bin_fmt_button_left) {
@@ -459,7 +563,7 @@ TEST(makcu_bin_fmt_button_unknown_falls_back_to_ascii) {
     int len = proto_fmt_button(&s, buf, sizeof(buf), "unknown_btn", 1);
     ASSERT(len > 0);
     // Should fall back to ASCII format
-    ASSERT_STR_EQ((char*)buf, "km.unknown_btn(1)\n");
+    ASSERT_STR_EQ((char*)buf, "km.unknown_btn(1)\r\n");
 }
 
 TEST(makcu_bin_fmt_scroll_falls_back_to_ascii) {
@@ -468,149 +572,7 @@ TEST(makcu_bin_fmt_scroll_falls_back_to_ascii) {
     uint8_t buf[64];
     int len = proto_fmt_scroll(&s, buf, sizeof(buf), 1);
     ASSERT(len > 0);
-    ASSERT_STR_EQ((char*)buf, "km.wheel(1)\n");
-}
-
-// ============================================================================
-// MAKCU binary parse tests
-// ============================================================================
-
-TEST(makcu_bin_parse_ok_response) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    parse_log_t log = {0};
-
-    // Binary response: [0x50] [CMD=0x08] [LEN=1,0] [0x00=OK]
-    uint8_t data[] = {0x50, 0x08, 0x01, 0x00, 0x00};
-    proto_parse(&s, data, sizeof(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-}
-
-TEST(makcu_bin_parse_err_response) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    parse_log_t log = {0};
-
-    // Binary response with error: [0x50] [CMD=0x08] [LEN=1,0] [0x01=ERR]
-    uint8_t data[] = {0x50, 0x08, 0x01, 0x00, 0x01};
-    proto_parse(&s, data, sizeof(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_ERR_NACK);
-}
-
-TEST(makcu_bin_parse_zero_length_payload) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    parse_log_t log = {0};
-
-    // Binary response with zero payload: [0x50] [CMD=0x08] [LEN=0,0]
-    uint8_t data[] = {0x50, 0x08, 0x00, 0x00};
-    proto_parse(&s, data, sizeof(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-}
-
-TEST(makcu_bin_parse_ascii_fallthrough) {
-    // MAKCU binary parser should also handle ASCII text lines
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    parse_log_t log = {0};
-
-    const char* data = "km.move(10,-5)\r\n>>>\r\n";
-    proto_parse(&s, (const uint8_t*)data, strlen(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 2);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-    ASSERT_EQ_INT(log.results[1], PROTO_OK);
-}
-
-TEST(makcu_bin_parse_ascii_error_fallthrough) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    parse_log_t log = {0};
-
-    const char* data = "ERR: bad cmd\r\n";
-    proto_parse(&s, (const uint8_t*)data, strlen(data), log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_ERR_NACK);
-}
-
-TEST(makcu_bin_parse_mixed_binary_and_ascii) {
-    // Binary frame followed by ASCII prompt
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    parse_log_t log = {0};
-
-    uint8_t data[32];
-    int pos = 0;
-    // Binary OK response
-    data[pos++] = 0x50; data[pos++] = 0x08;
-    data[pos++] = 0x01; data[pos++] = 0x00;
-    data[pos++] = 0x00; // OK
-    // ASCII prompt
-    const char* prompt = ">>>\r\n";
-    memcpy(&data[pos], prompt, strlen(prompt));
-    pos += strlen(prompt);
-
-    proto_parse(&s, data, pos, log_cb, &log);
-
-    ASSERT_EQ_INT(log.count, 2);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);  // binary
-    ASSERT_EQ_INT(log.results[1], PROTO_OK);  // ASCII prompt
-}
-
-TEST(makcu_bin_parse_incremental) {
-    // Feed binary frame byte-by-byte
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    parse_log_t log = {0};
-
-    uint8_t data[] = {0x50, 0x08, 0x01, 0x00, 0x00};
-    for (size_t i = 0; i < sizeof(data); i++) {
-        proto_parse(&s, &data[i], 1, log_cb, &log);
-    }
-
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-}
-
-TEST(makcu_bin_parse_oversized_resets) {
-    // A frame claiming a huge payload should reset, not overflow
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-    parse_log_t log = {0};
-
-    // Claim payload length of 0xFFFF (> rx_buf capacity)
-    uint8_t data[] = {0x50, 0x08, 0xFF, 0xFF};
-    proto_parse(&s, data, sizeof(data), log_cb, &log);
-
-    // Should reset and not fire callback
-    ASSERT_EQ_INT(log.count, 0);
-
-    // Parser should recover — feed a normal ASCII line after
-    const char* recovery = ">>>\r\n";
-    proto_parse(&s, (const uint8_t*)recovery, strlen(recovery), log_cb, &log);
-    ASSERT_EQ_INT(log.count, 1);
-    ASSERT_EQ_INT(log.results[0], PROTO_OK);
-}
-
-TEST(makcu_bin_reset_clears_state) {
-    proto_state_t s;
-    proto_init(&s, DEV_MAKCU);
-
-    // Feed partial binary frame
-    uint8_t partial[] = {0x50, 0x08};
-    proto_parse(&s, partial, sizeof(partial), NULL, NULL);
-
-    proto_reset(&s);
-    ASSERT_EQ_INT(s.rx_pos, 0);
-    ASSERT_EQ_INT(s.parse_state, 0);  // MBIN_IDLE
-    ASSERT_EQ_INT(s.parse_expect, 0);
+    ASSERT_STR_EQ((char*)buf, "km.wheel(1)\r\n");
 }
 
 // ============================================================================
@@ -710,16 +672,24 @@ int main(void) {
     run_test_ascii_fmt_transform();
     run_test_makcu_no_transform();
 
-    printf("\nASCII Parse:\n");
-    run_test_ascii_parse_ok_prompt();
-    run_test_ascii_parse_echo_response();
-    run_test_ascii_parse_error();
-    run_test_ascii_parse_ok_text();
-    run_test_ascii_parse_incremental();
-    run_test_ascii_parse_multiple_lines();
-    run_test_ascii_parse_null_callback();
-    run_test_ascii_parse_empty_lines();
-    run_test_ascii_reset_clears_state();
+    printf("\nReply Parser:\n");
+    run_test_parse_query_reply_prompt_without_newline();
+    run_test_parse_err_after_prompt_is_error();
+    run_test_parse_ok_then_err_then_ok();
+    run_test_parse_echo_on_reply_is_one_reply();
+    run_test_parse_echo_result_prompt();
+    run_test_parse_echo_then_err_is_error_reply();
+    run_test_parse_bytewise_same_as_bulk();
+    run_test_parse_prompt_split_across_reads();
+    run_test_parse_legacy_prompt_with_crlf();
+    run_test_parse_lf_only_and_cr_only();
+    run_test_parse_empty_lines_ignored();
+    run_test_parse_null_callback();
+    run_test_parse_reset_drops_partial_line();
+    run_test_parse_long_line_truncated();
+    run_test_parse_button_callback_mask_bytes();
+    run_test_parse_v2_frames_and_text();
+    run_test_parse_v2_oversized_length_resyncs();
 
     printf("\nMAKCU Binary Format:\n");
     run_test_makcu_bin_fmt_move_falls_back_to_ascii();
@@ -729,17 +699,6 @@ int main(void) {
     run_test_makcu_bin_fmt_button_side();
     run_test_makcu_bin_fmt_button_unknown_falls_back_to_ascii();
     run_test_makcu_bin_fmt_scroll_falls_back_to_ascii();
-
-    printf("\nMAKCU Binary Parse:\n");
-    run_test_makcu_bin_parse_ok_response();
-    run_test_makcu_bin_parse_err_response();
-    run_test_makcu_bin_parse_zero_length_payload();
-    run_test_makcu_bin_parse_ascii_fallthrough();
-    run_test_makcu_bin_parse_ascii_error_fallthrough();
-    run_test_makcu_bin_parse_mixed_binary_and_ascii();
-    run_test_makcu_bin_parse_incremental();
-    run_test_makcu_bin_parse_oversized_resets();
-    run_test_makcu_bin_reset_clears_state();
 
     printf("\nProto Init:\n");
     run_test_proto_init_kmbox_ascii();

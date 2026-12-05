@@ -489,14 +489,21 @@ void send_move_traced(int dx, int dy) {
     else debug_log_append("TX FAIL: write returned %d, errno=%d", w, errno);
 }
 
-static void response_cb(proto_result_t result, const uint8_t* data,
-                        uint16_t len, void* ctx) {
-    (void)data; (void)len; (void)ctx;
-    if (result == PROTO_OK) {
+// Count one OK or error per completed command reply. Echo lines, prompts
+// and device callbacks are not replies on their own.
+static void response_cb(const proto_event_t* ev, void* ctx) {
+    (void)ctx;
+    if (ev->kind == PROTO_EV_LINE && ev->result != PROTO_OK) {
+        debug_log_append("DEVICE ERR: %.*s", (int)ev->len, (const char*)ev->data);
+        return;
+    }
+    if (ev->kind != PROTO_EV_REPLY) return;
+    if (ev->result == PROTO_OK) {
         plat_atomic_inc(&g_stat_ok);
     } else {
         plat_atomic_inc(&g_stat_err);
-        debug_log_append("PROTO ERR: result=%d len=%u", (int)result, (unsigned)len);
+        if (ev->cmd)
+            debug_log_append("PROTO ERR: binary reply cmd=0x%02X rejected", ev->cmd);
     }
 }
 

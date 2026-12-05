@@ -228,8 +228,39 @@ typedef enum {
     PROTO_ERR_INVALID,
 } proto_result_t;
 
-typedef void (*proto_response_cb_t)(proto_result_t result, const uint8_t* data,
-                                    uint16_t len, void* ctx);
+/**
+ * What the reply parser found in the byte stream.
+ *
+ *   PROTO_EV_LINE      A text line: a command echo or a result. CR/LF and any
+ *                      leading ">>> " prompt are removed. data is NUL-terminated.
+ *                      result is PROTO_ERR_NACK for lines starting with "ERR".
+ *   PROTO_EV_PROMPT    The ">>> " input prompt (no line terminator follows it).
+ *   PROTO_EV_CALLBACK  Unsolicited device output: a button-state callback
+ *                      ("km." + mask byte), "Axes(...)", "Keys(...)" and similar
+ *                      lines, or a binary stream frame. Not a command reply.
+ *   PROTO_EV_FRAME     A binary reply frame. data = [CMD][payload...], cmd = CMD.
+ *   PROTO_EV_REPLY     One command's reply is complete. result is PROTO_OK or
+ *                      PROTO_ERR_NACK. Count these for OK/error statistics.
+ *                      data/len repeat the line or frame that completed it
+ *                      (">>> " for a prompt).
+ */
+typedef enum {
+    PROTO_EV_LINE,
+    PROTO_EV_PROMPT,
+    PROTO_EV_CALLBACK,
+    PROTO_EV_FRAME,
+    PROTO_EV_REPLY,
+} proto_event_kind_t;
+
+typedef struct {
+    proto_event_kind_t kind;
+    proto_result_t     result;
+    const uint8_t*     data;
+    uint16_t           len;
+    uint8_t            cmd;     // binary frame command byte, 0 for text
+} proto_event_t;
+
+typedef void (*proto_event_cb_t)(const proto_event_t* ev, void* ctx);
 
 // ============================================================================
 // Device Profile
@@ -264,7 +295,7 @@ typedef struct {
     int (*fmt_scroll)(uint8_t* buf, size_t buflen, int8_t delta);
     int (*fmt_transform)(uint8_t* buf, size_t buflen, int16_t sx, int16_t sy, bool en);
     int (*parse_response)(proto_state_t* s, const uint8_t* data, size_t len,
-                          proto_response_cb_t cb, void* ctx);
+                          proto_event_cb_t cb, void* ctx);
     void (*reset_parser)(proto_state_t* s);
 } proto_ops_t;
 
@@ -276,6 +307,12 @@ struct proto_state {
     uint16_t                rx_pos;
     uint8_t                 parse_state;
     uint16_t                parse_expect;
+    // Reply framing (see proto_set_prompted)
+    bool                    prompted;        // replies end with ">>> "
+    bool                    cb_prompted;     // callbacks are followed by ">>> "
+    bool                    reply_err;       // an ERR line arrived in this reply
+    bool                    last_was_cb;     // last item parsed was a callback
+    uint8_t                 cb_mask;         // "km." + mask callback byte
 };
 
 // ============================================================================
@@ -283,6 +320,15 @@ struct proto_state {
 // ============================================================================
 
 void                    proto_init(proto_state_t* state, device_type_t device);
+
+/**
+ * Tell the parser whether the device ends each reply with the ">>> " prompt.
+ * True for KMBox, MAKCU and the Ferrum Software API (echo on). False for the
+ * Ferrum Legacy API and Ferrum with km.echo(0): there a result line is the
+ * whole reply and setters reply with nothing. If a prompt arrives while this
+ * is false, the parser switches it on.
+ */
+void                    proto_set_prompted(proto_state_t* state, bool prompted);
 const device_profile_t* proto_get_profile(device_type_t device);
 device_type_t           device_from_name(const char* name);
 
@@ -304,7 +350,7 @@ static inline int proto_fmt_transform(proto_state_t* s, uint8_t* b, size_t l,
     { return s->ops.fmt_transform ? s->ops.fmt_transform(b, l, sx, sy, en) : -1; }
 
 static inline int proto_parse(proto_state_t* s, const uint8_t* d, size_t l,
-                              proto_response_cb_t cb, void* ctx)
+                              proto_event_cb_t cb, void* ctx)
     { return s->ops.parse_response(s, d, l, cb, ctx); }
 
 static inline void proto_reset(proto_state_t* s)

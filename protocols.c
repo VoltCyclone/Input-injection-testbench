@@ -88,18 +88,18 @@ static const device_profile_t profiles[DEV_COUNT] = {
 // Ferrum One is a documented KMBox B+ Pro drop-in replacement.
 
 static int ascii_fmt_move(uint8_t* buf, size_t buflen, int16_t dx, int16_t dy) {
-    return snprintf((char*)buf, buflen, "km.move(%d,%d)\n", dx, dy);
+    return snprintf((char*)buf, buflen, "km.move(%d,%d)\r\n", dx, dy);
 }
 
 static int ascii_fmt_button(uint8_t* buf, size_t buflen,
                             const char* button, uint8_t state) {
     // button: "left", "right", "middle", "side1", "side2"
     // state:  0=release, 1=down, 2=silent_release (MAKCU only)
-    return snprintf((char*)buf, buflen, "km.%s(%u)\n", button, state);
+    return snprintf((char*)buf, buflen, "km.%s(%u)\r\n", button, state);
 }
 
 static int ascii_fmt_scroll(uint8_t* buf, size_t buflen, int8_t delta) {
-    return snprintf((char*)buf, buflen, "km.wheel(%d)\n", delta);
+    return snprintf((char*)buf, buflen, "km.wheel(%d)\r\n", delta);
 }
 
 static int ascii_fmt_transform(uint8_t* buf, size_t buflen,
@@ -108,69 +108,222 @@ static int ascii_fmt_transform(uint8_t* buf, size_t buflen,
     // Controls physical mouse passthrough.
     //   sx=0, sy=0, enable=1  -> block physical mouse
     //   sx=256, sy=256, enable=0 -> restore passthrough
-    return snprintf((char*)buf, buflen, "km.transform(%d,%d,%d)\n",
+    return snprintf((char*)buf, buflen, "km.transform(%d,%d,%d)\r\n",
                     sx, sy, enable ? 1 : 0);
 }
 
-// ── ASCII Response Parser ──
+// ── Reply Parser (shared by every protocol) ──
 //
-// Responses are line-based text ending in \r\n, with a ">>>" prompt
-// after each complete response. We accumulate bytes until we see \n,
-// then classify the line:
-//   ">>>"           -> PROTO_OK (prompt, command completed)
-//   "ok"            -> PROTO_OK
-//   "km.<echo>"     -> PROTO_OK (setter echo)
-//   "ERR..."        -> PROTO_ERR_NACK
+// Text replies follow one pattern on KMBox, MAKCU and Ferrum:
 //
-// Binary streaming responses (km.mouse<8 bytes>, km.buttons<1 byte>)
-// from MAKCU also arrive in this stream but are terminated the same way.
+//   [echo "\r\n"] [result "\r\n"] ">>> "
+//
+// The ">>> " prompt has no line terminator after it, so the next reply's
+// first line arrives straight after it: "ERR\r\n>>> " followed by another
+// "ERR\r\n" reads as ">>> ERR\r\n". The prompt is therefore recognised at the
+// start of a line as soon as its four bytes are in, and removed before the
+// rest of the line is classified.
+//
+//   - A line starting with "ERR" is an error (MAKCU).
+//   - "km." followed by one byte below 0x20 is a button-state callback; the
+//     mask byte can be '\r' or '\n', so it is read before line splitting.
+//   - "Axes(", "Keys(", "ControllerAxes(", "ControllerButtons(",
+//     "MouseOutput(" and "km.pc(" lines are callbacks (Ferrum / MAKCU).
+//   - In prompted mode a non-callback prompt ends a reply. A Ferrum callback
+//     is followed by its own prompt, which does not end a reply.
+//   - In unprompted mode (Ferrum Legacy API, echo off) every non-callback
+//     line is a whole reply.
+//   - Empty lines are skipped. '\r' and '\n' both end a line.
 
-static int ascii_parse_response(proto_state_t* s, const uint8_t* data, size_t len,
-                                proto_response_cb_t cb, void* ctx) {
-    int consumed = 0;
-    for (size_t i = 0; i < len; i++) {
-        uint8_t c = data[i];
-        consumed++;
+#define MAKCU_FRAME_START_V2 0x50
 
-        if (c == '\n') {
-            if (s->rx_pos > 0) {
-                // Strip trailing \r
-                if (s->rx_pos > 0 && s->rx_buf[s->rx_pos - 1] == '\r')
-                    s->rx_pos--;
-                s->rx_buf[s->rx_pos] = '\0';
+enum {
+    PS_TEXT = 0,      // accumulating a text line
+    PS_CB_EOL,        // got "km." + mask byte, waiting for the line end
+    PS_V2_CMD,        // 0x50 frame: CMD
+    PS_V2_LEN_LO,
+    PS_V2_LEN_HI,
+    PS_V2_PAYLOAD,
+};
 
-                proto_result_t result;
-                if (strcmp((char*)s->rx_buf, ">>>") == 0) {
-                    result = PROTO_OK;
-                } else if (strcmp((char*)s->rx_buf, "ok") == 0) {
-                    result = PROTO_OK;
-                } else if (strncmp((char*)s->rx_buf, "ERR", 3) == 0) {
-                    result = PROTO_ERR_NACK;
-                } else if (strncmp((char*)s->rx_buf, "km.", 3) == 0) {
-                    // Setter echo or getter response — both OK
-                    result = PROTO_OK;
-                } else {
-                    result = PROTO_OK; // Unknown line, treat as info
-                }
-
-                if (cb) cb(result, s->rx_buf, s->rx_pos, ctx);
-                s->rx_pos = 0;
-            }
-        } else if (c == '\r') {
-            // Buffer it; will be stripped when \n arrives
-            if (s->rx_pos < sizeof(s->rx_buf) - 1)
-                s->rx_buf[s->rx_pos++] = c;
-        } else {
-            if (s->rx_pos < sizeof(s->rx_buf) - 1)
-                s->rx_buf[s->rx_pos++] = c;
-        }
-    }
-    return consumed;
+static void emit(proto_event_cb_t cb, void* ctx, proto_event_kind_t kind,
+                 proto_result_t result, const uint8_t* data, uint16_t len,
+                 uint8_t cmd) {
+    if (!cb) return;
+    proto_event_t ev = { kind, result, data, len, cmd };
+    cb(&ev, ctx);
 }
 
-static void ascii_reset_parser(proto_state_t* s) {
+static const uint8_t PROMPT_TEXT[] = ">>> ";
+
+// End of a reply: one REPLY event, then reset the per-reply error flag.
+static void end_reply(proto_state_t* s, proto_event_cb_t cb, void* ctx,
+                      bool err, const uint8_t* data, uint16_t len, uint8_t cmd) {
+    emit(cb, ctx, PROTO_EV_REPLY, (err || s->reply_err) ? PROTO_ERR_NACK : PROTO_OK,
+         data, len, cmd);
+    s->reply_err = false;
+}
+
+static void handle_prompt(proto_state_t* s, proto_event_cb_t cb, void* ctx) {
+    emit(cb, ctx, PROTO_EV_PROMPT, PROTO_OK, PROMPT_TEXT, 4, 0);
+    if (s->last_was_cb && s->cb_prompted) {
+        // This prompt belongs to a callback, not to a command.
+        s->last_was_cb = false;
+        return;
+    }
+    s->last_was_cb = false;
+    if (!s->prompted) {
+        // Unprompted mode, but the device sends prompts: it has echo on.
+        s->prompted = true;
+        s->reply_err = false;
+        return;   // the result line(s) before it were already counted
+    }
+    end_reply(s, cb, ctx, false, PROMPT_TEXT, 4, 0);
+}
+
+static bool starts_with(const uint8_t* buf, uint16_t len, const char* prefix) {
+    size_t n = strlen(prefix);
+    return len >= n && memcmp(buf, prefix, n) == 0;
+}
+
+static bool is_callback_line(const uint8_t* buf, uint16_t len) {
+    return starts_with(buf, len, "Axes(") || starts_with(buf, len, "Keys(") ||
+           starts_with(buf, len, "ControllerAxes(") ||
+           starts_with(buf, len, "ControllerButtons(") ||
+           starts_with(buf, len, "MouseOutput(") ||
+           starts_with(buf, len, "km.pc(");
+}
+
+static void handle_line(proto_state_t* s, proto_event_cb_t cb, void* ctx) {
+    uint16_t len = s->rx_pos;
     s->rx_pos = 0;
-    s->parse_state = 0;
+    if (len == 0) return;
+    s->rx_buf[len] = '\0';
+
+    if (is_callback_line(s->rx_buf, len)) {
+        emit(cb, ctx, PROTO_EV_CALLBACK, PROTO_OK, s->rx_buf, len, 0);
+        s->last_was_cb = true;
+        return;
+    }
+    s->last_was_cb = false;
+    bool err = starts_with(s->rx_buf, len, "ERR");
+    emit(cb, ctx, PROTO_EV_LINE, err ? PROTO_ERR_NACK : PROTO_OK, s->rx_buf, len, 0);
+    if (s->prompted) {
+        if (err) s->reply_err = true;
+    } else {
+        end_reply(s, cb, ctx, err, s->rx_buf, len, 0);
+    }
+}
+
+static void handle_button_cb(proto_state_t* s, proto_event_cb_t cb, void* ctx) {
+    uint8_t text[5] = { 'k', 'm', '.', s->cb_mask, 0 };
+    emit(cb, ctx, PROTO_EV_CALLBACK, PROTO_OK, text, 4, 0);
+    s->last_was_cb = true;
+    s->rx_pos = 0;
+}
+
+// One text byte. Returns after the byte is fully handled.
+static void text_byte(proto_state_t* s, uint8_t c, proto_event_cb_t cb, void* ctx) {
+    // Prompt: ">>>" at the start of a line, then a space (or a line end).
+    if (s->rx_pos == 3 && memcmp(s->rx_buf, ">>>", 3) == 0) {
+        s->rx_pos = 0;
+        handle_prompt(s, cb, ctx);
+        if (c == ' ' || c == '\r' || c == '\n') return;
+        // ">>>" directly followed by text: the text starts a new line.
+    }
+    // Button callback: "km." followed by a mask byte below 0x20.
+    if (s->rx_pos == 3 && c < 0x20 && memcmp(s->rx_buf, "km.", 3) == 0) {
+        s->cb_mask = c;
+        s->parse_state = PS_CB_EOL;
+        return;
+    }
+    if (c == '\r' || c == '\n') {
+        handle_line(s, cb, ctx);
+        return;
+    }
+    if (s->rx_pos < sizeof(s->rx_buf) - 1)
+        s->rx_buf[s->rx_pos++] = c;
+}
+
+// ── MAKCU V2 reply frames ──
+//
+//   Setter: [0x50] [CMD] [01 00] [0x00 = OK | 0x01 = ERR]
+//   Getter: [0x50] [CMD] [LEN_LO] [LEN_HI] [data...]
+//
+// The tool only sends setters in this mode, so a 1-byte payload of 0x01 is
+// read as ERR. (A getter whose 1-byte answer is 1 would look the same.)
+// Event data is [CMD][payload...].
+
+static void finish_v2_frame(proto_state_t* s, proto_event_cb_t cb, void* ctx) {
+    uint16_t n = s->rx_pos;          // CMD + payload
+    s->rx_pos = 0;
+    bool err = (s->parse_expect == 1 && s->rx_buf[1] == 0x01);
+    proto_result_t r = err ? PROTO_ERR_NACK : PROTO_OK;
+    emit(cb, ctx, PROTO_EV_FRAME, r, s->rx_buf, n, s->rx_buf[0]);
+    end_reply(s, cb, ctx, err, s->rx_buf, n, s->rx_buf[0]);
+    s->last_was_cb = false;
+}
+
+static int parse_stream(proto_state_t* s, const uint8_t* data, size_t len,
+                        proto_event_cb_t cb, void* ctx) {
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = data[i];
+        switch (s->parse_state) {
+        case PS_TEXT:
+            if (s->rx_pos == 0 && s->type == PROTO_MAKCU_BIN && c == MAKCU_FRAME_START_V2) {
+                s->parse_state = PS_V2_CMD;
+                break;
+            }
+            text_byte(s, c, cb, ctx);
+            break;
+
+        case PS_CB_EOL:
+            if (c == '\r') break;               // "\r\n" after the mask byte
+            s->parse_state = PS_TEXT;
+            handle_button_cb(s, cb, ctx);
+            if (c != '\n') text_byte(s, c, cb, ctx);
+            break;
+
+        case PS_V2_CMD:
+            s->rx_buf[0] = c;
+            s->parse_state = PS_V2_LEN_LO;
+            break;
+        case PS_V2_LEN_LO:
+            s->parse_expect = c;
+            s->parse_state = PS_V2_LEN_HI;
+            break;
+        case PS_V2_LEN_HI:
+            s->parse_expect |= (uint16_t)c << 8;
+            s->rx_pos = 1;
+            if (s->parse_expect > sizeof(s->rx_buf) - 2) {
+                // Impossible length: drop the header and resync on text.
+                s->parse_state = PS_TEXT;
+                s->rx_pos = 0;
+            } else if (s->parse_expect == 0) {
+                s->parse_state = PS_TEXT;
+                finish_v2_frame(s, cb, ctx);
+            } else {
+                s->parse_state = PS_V2_PAYLOAD;
+            }
+            break;
+        case PS_V2_PAYLOAD:
+            s->rx_buf[s->rx_pos++] = c;
+            if (s->rx_pos - 1 >= s->parse_expect) {
+                s->parse_state = PS_TEXT;
+                finish_v2_frame(s, cb, ctx);
+            }
+            break;
+        }
+    }
+    return (int)len;
+}
+
+static void parser_reset(proto_state_t* s) {
+    s->rx_pos = 0;
+    s->parse_state = PS_TEXT;
+    s->parse_expect = 0;
+    s->reply_err = false;
+    s->last_was_cb = false;
 }
 
 // ============================================================================
@@ -227,7 +380,7 @@ static int makcu_bin_frame(uint8_t* buf, size_t buflen,
 // Binary move: not yet documented, use short ASCII (MAKCU accepts without km prefix)
 static int makcu_bin_fmt_move(uint8_t* buf, size_t buflen,
                               int16_t dx, int16_t dy) {
-    return snprintf((char*)buf, buflen, ".move(%d,%d)\n", dx, dy);
+    return snprintf((char*)buf, buflen, ".move(%d,%d)\r\n", dx, dy);
 }
 
 // Binary button: uses documented command bytes
@@ -249,121 +402,6 @@ static int makcu_bin_fmt_scroll(uint8_t* buf, size_t buflen, int8_t delta) {
     return ascii_fmt_scroll(buf, buflen, delta);
 }
 
-// ── MAKCU V2 Binary Parser ──
-//
-// State machine for [0x50] [CMD] [LEN_LO] [LEN_HI] [PAYLOAD...]
-// Since MAKCU also responds to ASCII commands with ASCII responses,
-// this parser handles both: if we see 0x50, we parse binary; otherwise
-// we fall through to accumulating text lines.
-
-enum {
-    MBIN_IDLE = 0,    // Waiting for 0x50 or text
-    MBIN_CMD,         // Reading CMD byte
-    MBIN_LEN_LO,     // Reading LEN_LO
-    MBIN_LEN_HI,     // Reading LEN_HI
-    MBIN_PAYLOAD,     // Reading payload bytes
-};
-
-static int makcu_bin_parse_response(proto_state_t* s, const uint8_t* data, size_t len,
-                                    proto_response_cb_t cb, void* ctx) {
-    int consumed = 0;
-
-    for (size_t i = 0; i < len; i++) {
-        uint8_t c = data[i];
-        consumed++;
-
-        switch (s->parse_state) {
-        case MBIN_IDLE:
-            if (c == MAKCU_FRAME_START) {
-                // Start of binary frame
-                s->parse_state = MBIN_CMD;
-                s->rx_pos = 0;
-                s->parse_expect = 0;
-            } else {
-                // ASCII text — accumulate and parse as text line
-                if (c == '\n') {
-                    if (s->rx_pos > 0) {
-                        if (s->rx_pos > 0 && s->rx_buf[s->rx_pos - 1] == '\r')
-                            s->rx_pos--;
-                        s->rx_buf[s->rx_pos] = '\0';
-
-                        proto_result_t result;
-                        if (strcmp((char*)s->rx_buf, ">>>") == 0)
-                            result = PROTO_OK;
-                        else if (strncmp((char*)s->rx_buf, "ERR", 3) == 0)
-                            result = PROTO_ERR_NACK;
-                        else
-                            result = PROTO_OK;
-
-                        if (cb) cb(result, s->rx_buf, s->rx_pos, ctx);
-                        s->rx_pos = 0;
-                    }
-                } else if (s->rx_pos < sizeof(s->rx_buf) - 1) {
-                    s->rx_buf[s->rx_pos++] = c;
-                }
-            }
-            break;
-
-        case MBIN_CMD:
-            s->rx_buf[0] = c;  // Store CMD
-            s->parse_state = MBIN_LEN_LO;
-            break;
-
-        case MBIN_LEN_LO:
-            s->rx_buf[1] = c;  // LEN_LO
-            s->parse_state = MBIN_LEN_HI;
-            break;
-
-        case MBIN_LEN_HI:
-            s->rx_buf[2] = c;  // LEN_HI
-            s->parse_expect = (uint16_t)s->rx_buf[1] | ((uint16_t)c << 8);
-            if (s->parse_expect > sizeof(s->rx_buf) - 10) {
-                // Sanity: too large, reset
-                s->parse_state = MBIN_IDLE;
-                s->rx_pos = 0;
-                break;
-            }
-            s->rx_pos = 0;
-            if (s->parse_expect == 0) {
-                // Zero-length payload — complete frame
-                if (cb) cb(PROTO_OK, s->rx_buf, 3, ctx);
-                s->parse_state = MBIN_IDLE;
-            } else {
-                s->parse_state = MBIN_PAYLOAD;
-            }
-            break;
-
-        case MBIN_PAYLOAD:
-            if (s->rx_pos + 3 < sizeof(s->rx_buf)) {
-                s->rx_buf[3 + s->rx_pos] = c;
-            }
-            s->rx_pos++;
-            if (s->rx_pos >= s->parse_expect) {
-                // Complete frame received
-                // rx_buf layout: [CMD] [LEN_LO] [LEN_HI] [payload...]
-                // For setters, payload[0] is 0x00=OK or 0x01=ERR
-                proto_result_t result = PROTO_OK;
-                if (s->parse_expect >= 1 && s->rx_buf[3] == 0x01)
-                    result = PROTO_ERR_NACK;
-
-                uint16_t total_len = 3 + s->parse_expect;
-                if (cb) cb(result, s->rx_buf, total_len, ctx);
-
-                s->parse_state = MBIN_IDLE;
-                s->rx_pos = 0;
-            }
-            break;
-        }
-    }
-    return consumed;
-}
-
-static void makcu_bin_reset_parser(proto_state_t* s) {
-    s->rx_pos = 0;
-    s->parse_state = MBIN_IDLE;
-    s->parse_expect = 0;
-}
-
 // ============================================================================
 // Protocol API
 // ============================================================================
@@ -373,6 +411,7 @@ void proto_init(proto_state_t* state, device_type_t device) {
 
     if (device >= DEV_COUNT) device = DEV_KMBOX;
     state->profile = &profiles[device];
+    state->prompted = true;
 
     // All three devices support ASCII. MAKCU can also use binary V2.
     // Default to ASCII for KMBox and Ferrum, binary V2 for MAKCU.
@@ -383,8 +422,8 @@ void proto_init(proto_state_t* state, device_type_t device) {
             .fmt_button     = makcu_bin_fmt_button,
             .fmt_scroll     = makcu_bin_fmt_scroll,
             .fmt_transform  = NULL,  // MAKCU uses km.bypass() instead
-            .parse_response = makcu_bin_parse_response,
-            .reset_parser   = makcu_bin_reset_parser,
+            .parse_response = parse_stream,
+            .reset_parser   = parser_reset,
         };
     } else {
         state->type = PROTO_ASCII;
@@ -393,10 +432,15 @@ void proto_init(proto_state_t* state, device_type_t device) {
             .fmt_button     = ascii_fmt_button,
             .fmt_scroll     = ascii_fmt_scroll,
             .fmt_transform  = ascii_fmt_transform,
-            .parse_response = ascii_parse_response,
-            .reset_parser   = ascii_reset_parser,
+            .parse_response = parse_stream,
+            .reset_parser   = parser_reset,
         };
     }
+}
+
+void proto_set_prompted(proto_state_t* state, bool prompted) {
+    state->prompted = prompted;
+    state->reply_err = false;
 }
 
 const device_profile_t* proto_get_profile(device_type_t device) {
