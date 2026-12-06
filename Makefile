@@ -11,6 +11,9 @@
 # ── Platform detection ──────────────────────────────────────────────
 UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
 
+# The platform blocks below define object rules first; build the app by default.
+.DEFAULT_GOAL := all
+
 ifdef CROSS
   ifeq ($(CROSS),win64)
     PLATFORM := Windows

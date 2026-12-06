@@ -111,6 +111,10 @@ void plat_time_init(void);
 /** Return microseconds since an arbitrary epoch. */
 uint64_t plat_time_us(void);
 
+#ifndef PLATFORM_WINDOWS
+#include <unistd.h>   /* usleep; must be at file scope, not inside a function */
+#endif
+
 /** Sleep for the given number of microseconds. */
 static inline void plat_usleep(uint32_t us) {
 #ifdef PLATFORM_WINDOWS
@@ -124,7 +128,6 @@ static inline void plat_usleep(uint32_t us) {
         while (plat_time_us() < end) { /* spin */ }
     }
 #else
-    #include <unistd.h>
     usleep(us);
 #endif
 }

@@ -489,14 +489,21 @@ void send_move_traced(int dx, int dy) {
     else debug_log_append("TX FAIL: write returned %d, errno=%d", w, errno);
 }
 
-static void response_cb(proto_result_t result, const uint8_t* data,
-                        uint16_t len, void* ctx) {
-    (void)data; (void)len; (void)ctx;
-    if (result == PROTO_OK) {
+// Count one OK or error per completed command reply. Echo lines, prompts
+// and device callbacks are not replies on their own.
+static void response_cb(const proto_event_t* ev, void* ctx) {
+    (void)ctx;
+    if (ev->kind == PROTO_EV_LINE && ev->result != PROTO_OK) {
+        debug_log_append("DEVICE ERR: %.*s", (int)ev->len, (const char*)ev->data);
+        return;
+    }
+    if (ev->kind != PROTO_EV_REPLY) return;
+    if (ev->result == PROTO_OK) {
         plat_atomic_inc(&g_stat_ok);
     } else {
         plat_atomic_inc(&g_stat_err);
-        debug_log_append("PROTO ERR: result=%d len=%u", (int)result, (unsigned)len);
+        if (ev->cmd)
+            debug_log_append("PROTO ERR: binary reply cmd=0x%02X rejected", ev->cmd);
     }
 }
 
@@ -788,6 +795,69 @@ void cli_print_results(const char* test_name) {
            (long long)g_stat_sent, (long long)g_stat_ok, (long long)g_stat_err);
 }
 
+// ── Connect: open, identify (km.version()) and switch baud ──
+
+typedef struct {
+    const char* port;
+    bool        print;
+} link_ctx_t;
+
+static bool link_open(void* c, int baud) {
+    link_ctx_t* l = (link_ctx_t*)c;
+    if (g_serial_fd != PLAT_SERIAL_INVALID) plat_serial_close(g_serial_fd);
+    g_serial_fd = plat_serial_open(l->port, baud);
+    return g_serial_fd != PLAT_SERIAL_INVALID;
+}
+static void link_close(void* c) {
+    (void)c;
+    if (g_serial_fd != PLAT_SERIAL_INVALID) plat_serial_close(g_serial_fd);
+    g_serial_fd = PLAT_SERIAL_INVALID;
+}
+static int link_write(void* c, const uint8_t* d, int n) {
+    (void)c;
+    debug_log_tx(d, n);
+    return plat_serial_write(g_serial_fd, d, n);
+}
+static int link_read(void* c, uint8_t* b, int n) {
+    (void)c;
+    int r = plat_serial_read(g_serial_fd, b, n);
+    if (r > 0) debug_log_rx(b, r);
+    return r;
+}
+static uint64_t link_now(void* c) { (void)c; return plat_time_us(); }
+static void link_sleep(void* c, uint32_t us) { (void)c; plat_usleep(us); }
+static void link_log_msg(void* c, const char* msg) {
+    link_ctx_t* l = (link_ctx_t*)c;
+    debug_log_append("CONNECT: %s", msg);
+    if (l->print) printf("  %s\n", msg);
+}
+
+proto_connect_result_t serial_connect(const char* port, int requested_baud, bool print) {
+    link_ctx_t ctx = { port, print };
+    proto_link_t link = { &ctx, link_open, link_close, link_write, link_read,
+                          link_now, link_sleep, link_log_msg };
+    proto_connect_result_t r = proto_connect(&g_proto, &link, requested_baud);
+    if (!r.opened) link_close(&ctx);
+    return r;
+}
+
+bool cli_init_proto(device_type_t device, const char* wire) {
+    proto_type_t type = PROTO_ASCII;
+    if (wire) {
+        type = proto_type_from_name(wire);
+        if (type == PROTO_COUNT) {
+            fprintf(stderr, "Unknown wire format: %s (use text, mak-api or v2)\n", wire);
+            return false;
+        }
+    }
+    if (!proto_init_mode(&g_proto, device, type)) {
+        fprintf(stderr, "%s does not support the %s wire format\n",
+                proto_get_profile(device)->name, proto_type_name(type));
+        return false;
+    }
+    return true;
+}
+
 void print_usage(const char* prog) {
     printf("KMBox Trace Analyzer\n\n");
     printf("Usage:\n");
@@ -798,6 +868,8 @@ void print_usage(const char* prog) {
     printf("  --proto NAME    Protocol: kmbox, ferrum, makcu (default: kmbox)\n");
     printf("  --test NAME     Test to run (see list below)\n");
     printf("  --baud RATE     Override baud rate\n");
+    printf("  --wire NAME     MAKCU wire format: text (default), mak-api (V4 binary),\n");
+    printf("                  v2 (legacy 0x50 binary, V3.x firmware)\n");
     printf("  --help          Show this help\n\n");
     printf("Tests: ");
     for (int i = 0; all_tests[i].name; i++)

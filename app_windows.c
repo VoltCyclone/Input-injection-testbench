@@ -665,8 +665,8 @@ static void do_connect(void) {
     GetWindowTextA(g_combo_port, port, sizeof(port));
     int baud = g_baud_override > 0 ? g_baud_override : g_proto.profile->default_baud;
     debug_log_append("Connecting to %s @ %d baud (%s)...", port, baud, g_proto.profile->name);
-    g_serial_fd = plat_serial_open(port, baud);
-    if (g_serial_fd == PLAT_SERIAL_INVALID) {
+    proto_connect_result_t cr = serial_connect(port, g_baud_override, false);
+    if (!cr.opened) {
         SetWindowTextW(g_label_status, L"Failed to open port");
         debug_log_append("CONNECT FAILED: could not open %s", port);
         return;
@@ -676,7 +676,8 @@ static void do_connect(void) {
     SetWindowTextW(g_btn_connect, L"Disconnect");
 
     wchar_t status[256];
-    swprintf(status, 256, L"Connected: %hs @ %d", g_proto.profile->name, baud);
+    swprintf(status, 256, L"Connected: %hs @ %d (device: %hs)", g_proto.profile->name,
+             cr.baud, proto_identity_name(cr.identity));
     SetWindowTextW(g_label_status, status);
     debug_log_append("Connected successfully");
 }
@@ -1020,6 +1021,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdSh
     char cli_proto[64] = "kmbox";
     char cli_test[64] = {0};
     int cli_baud = 0;
+    char cli_wire[32] = {0};
 
     for (int i = 1; i < argc; i++) {
         char arg[256];
@@ -1036,6 +1038,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdSh
             WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, cli_proto, 64, NULL, NULL);
         } else if (!strcmp(arg, "--test") && i+1 < argc) {
             WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, cli_test, 64, NULL, NULL);
+        } else if (!strcmp(arg, "--wire") && i+1 < argc) {
+            WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, cli_wire, 32, NULL, NULL);
         } else if (!strcmp(arg, "--baud") && i+1 < argc) {
             char b[32];
             WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, b, 32, NULL, NULL);
@@ -1051,16 +1055,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nCmdSh
         freopen("CONOUT$", "w", stdout);
         freopen("CONOUT$", "w", stderr);
 
-        proto_init(&g_proto, device_from_name(cli_proto));
+        if (!cli_init_proto(device_from_name(cli_proto), cli_wire[0] ? cli_wire : NULL)) {
+            trace_dealloc(); return 1;
+        }
         int baud = cli_baud > 0 ? cli_baud : g_proto.profile->default_baud;
 
         printf("Opening %s (%s @ %d)...\n", cli_port, g_proto.profile->name, baud);
-        g_serial_fd = plat_serial_open(cli_port, baud);
-        if (g_serial_fd == PLAT_SERIAL_INVALID) {
+        proto_connect_result_t cr = serial_connect(cli_port, cli_baud, true);
+        if (!cr.opened) {
             fprintf(stderr, "Failed to open port\n");
             trace_dealloc();
             return 1;
         }
+        printf("Connected at %d baud, device: %s\n", cr.baud, proto_identity_name(cr.identity));
 
         serial_reader_start();
 

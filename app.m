@@ -650,6 +650,54 @@ static int serial_open(const char* port, int baud) {
     return fd;
 }
 
+// ── Connect: open, identify (km.version()) and switch baud ──
+
+typedef struct {
+    const char* port;
+    bool        print;
+} link_ctx_t;
+
+static bool link_open(void* c, int baud) {
+    link_ctx_t* l = (link_ctx_t*)c;
+    if (g_serial_fd >= 0) close(g_serial_fd);
+    g_serial_fd = serial_open(l->port, baud);
+    return g_serial_fd >= 0;
+}
+static void link_close(void* c) {
+    (void)c;
+    if (g_serial_fd >= 0) close(g_serial_fd);
+    g_serial_fd = -1;
+}
+static int link_write(void* c, const uint8_t* d, int n) {
+    (void)c;
+    debug_log_hex("TX", d, n);
+    return (int)write(g_serial_fd, d, (size_t)n);
+}
+static int link_read(void* c, uint8_t* b, int n) {
+    (void)c;
+    ssize_t r = read(g_serial_fd, b, (size_t)n);
+    if (r > 0) debug_log_hex("RX", b, (int)r);
+    return r > 0 ? (int)r : 0;
+}
+static uint64_t link_now(void* c) { (void)c; return time_us(); }
+static void link_sleep(void* c, uint32_t us) { (void)c; usleep(us); }
+static void link_log_msg(void* c, const char* msg) {
+    link_ctx_t* l = (link_ctx_t*)c;
+    debug_log_append("CONNECT: %s", msg);
+    if (l->print) printf("  %s\n", msg);
+}
+
+// Open port for g_proto's device, identify it and switch to requested_baud
+// (0 = device default). Sets g_serial_fd. Call before starting the reader.
+static proto_connect_result_t serial_connect(const char* port, int requested_baud, bool print) {
+    link_ctx_t ctx = { port, print };
+    proto_link_t link = { &ctx, link_open, link_close, link_write, link_read,
+                          link_now, link_sleep, link_log_msg };
+    proto_connect_result_t r = proto_connect(&g_proto, &link, requested_baud);
+    if (!r.opened) link_close(&ctx);
+    return r;
+}
+
 static void send_move_traced(int dx, int dy) {
     trace_record_cmd((int16_t)dx, (int16_t)dy);
     if (g_serial_fd < 0) return;
@@ -673,14 +721,21 @@ static void send_move_traced(int dx, int dy) {
 static pthread_t g_reader_thread;
 static volatile bool g_reader_running = false;
 
-static void response_cb(proto_result_t result, const uint8_t* data,
-                        uint16_t len, void* ctx) {
-    (void)data; (void)len; (void)ctx;
-    if (result == PROTO_OK) {
+// Count one OK or error per completed command reply. Echo lines, prompts
+// and device callbacks are not replies on their own.
+static void response_cb(const proto_event_t* ev, void* ctx) {
+    (void)ctx;
+    if (ev->kind == PROTO_EV_LINE && ev->result != PROTO_OK) {
+        debug_log_append("DEVICE ERR: %.*s", (int)ev->len, (const char*)ev->data);
+        return;
+    }
+    if (ev->kind != PROTO_EV_REPLY) return;
+    if (ev->result == PROTO_OK) {
         __sync_fetch_and_add(&g_stat_ok, 1);
     } else {
         __sync_fetch_and_add(&g_stat_err, 1);
-        debug_log_append("PROTO ERR: result=%d len=%u", (int)result, (unsigned)len);
+        if (ev->cmd)
+            debug_log_append("PROTO ERR: binary reply cmd=0x%02X rejected", ev->cmd);
     }
 }
 
@@ -1855,8 +1910,8 @@ static void test_diag_ease(void) {
         const char* port = [_portCombo.stringValue UTF8String];
         int baud = g_baud_override > 0 ? g_baud_override : g_proto.profile->default_baud;
         debug_log_append("Connecting to %s @ %d baud (%s)...", port, baud, g_proto.profile->name);
-        g_serial_fd = serial_open(port, baud);
-        if (g_serial_fd < 0) {
+        proto_connect_result_t cr = serial_connect(port, g_baud_override, false);
+        if (!cr.opened) {
             _statusLabel.stringValue = [NSString stringWithFormat:@"Failed: %s", strerror(errno)];
             debug_log_append("CONNECT FAILED: %s (errno=%d)", strerror(errno), errno);
             return;
@@ -1865,8 +1920,8 @@ static void test_diag_ease(void) {
         pthread_create(&g_reader_thread, NULL, serial_reader_fn, NULL);
         _connected = YES;
         _connectBtn.title = @"Disconnect";
-        _statusLabel.stringValue = [NSString stringWithFormat:@"Connected: %s @ %d",
-            g_proto.profile->name, baud];
+        _statusLabel.stringValue = [NSString stringWithFormat:@"Connected: %s @ %d (device: %s)",
+            g_proto.profile->name, cr.baud, proto_identity_name(cr.identity)];
         debug_log_append("Connected successfully: fd=%d", g_serial_fd);
     }
 }
@@ -1987,9 +2042,11 @@ static void print_usage(const char* prog) {
     printf("  %s [options]                CLI test mode\n\n", prog);
     printf("Options:\n");
     printf("  --port PATH     Serial port (required for CLI)\n");
-    printf("  --proto NAME    Protocol: kmbox, ferrum, macku (default: kmbox)\n");
+    printf("  --proto NAME    Protocol: kmbox, ferrum, makcu (default: kmbox)\n");
     printf("  --test NAME     Test to run (see list below)\n");
     printf("  --baud RATE     Override baud rate\n");
+    printf("  --wire NAME     MAKCU wire format: text (default), mak-api (V4 binary),\n");
+    printf("                  v2 (legacy 0x50 binary, V3.x firmware)\n");
     printf("  --help          Show this help\n\n");
     printf("Tests: ");
     for (int i = 0; all_tests[i].name; i++)
@@ -2002,11 +2059,13 @@ int main(int argc, const char* argv[]) {
     const char* cli_proto = "kmbox";
     const char* cli_test = NULL;
     int cli_baud = 0;
+    const char* cli_wire = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]); return 0;
         }
+        if (!strcmp(argv[i], "--wire") && i+1 < argc) { cli_wire = argv[++i]; continue; }
         if (!strcmp(argv[i], "--port") && i+1 < argc)  cli_port = argv[++i];
         else if (!strcmp(argv[i], "--proto") && i+1 < argc) cli_proto = argv[++i];
         else if (!strcmp(argv[i], "--test") && i+1 < argc)  cli_test = argv[++i];
@@ -2019,12 +2078,23 @@ int main(int argc, const char* argv[]) {
 
     if (cli_test && cli_port) {
         // CLI mode: run test and exit
-        proto_init(&g_proto, device_from_name(cli_proto));
+        device_type_t dev = device_from_name(cli_proto);
+        proto_type_t wire = cli_wire ? proto_type_from_name(cli_wire) : PROTO_ASCII;
+        if (wire == PROTO_COUNT) {
+            fprintf(stderr, "Unknown wire format: %s (use text, mak-api or v2)\n", cli_wire);
+            trace_dealloc(); return 1;
+        }
+        if (!proto_init_mode(&g_proto, dev, wire)) {
+            fprintf(stderr, "%s does not support the %s wire format\n",
+                    proto_get_profile(dev)->name, proto_type_name(wire));
+            trace_dealloc(); return 1;
+        }
         int baud = cli_baud > 0 ? cli_baud : g_proto.profile->default_baud;
 
         printf("Opening %s (%s @ %d)...\n", cli_port, g_proto.profile->name, baud);
-        g_serial_fd = serial_open(cli_port, baud);
-        if (g_serial_fd < 0) { perror("open"); trace_dealloc(); return 1; }
+        proto_connect_result_t cr = serial_connect(cli_port, cli_baud, true);
+        if (!cr.opened) { perror("open"); trace_dealloc(); return 1; }
+        printf("Connected at %d baud, device: %s\n", cr.baud, proto_identity_name(cr.identity));
 
         g_reader_running = true;
         pthread_create(&g_reader_thread, NULL, serial_reader_fn, NULL);

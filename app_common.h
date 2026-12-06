@@ -135,6 +135,17 @@ void serial_reader_stop(void);
 void cli_print_results(const char* test_name);
 void print_usage(const char* prog);
 
+/**
+ * Open port for g_proto's device, identify it with km.version() and switch
+ * to requested_baud (0 = device default) where the device supports it.
+ * Sets g_serial_fd. Call before serial_reader_start(). print echoes the
+ * steps to stdout (CLI).
+ */
+proto_connect_result_t serial_connect(const char* port, int requested_baud, bool print);
+
+/** Initialise g_proto for the CLI. wire may be NULL (text). Prints and returns false on error. */
+bool cli_init_proto(device_type_t device, const char* wire);
+
 // ============================================================================
 // Debug Log Ring Buffer
 // ============================================================================
